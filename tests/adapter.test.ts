@@ -9,6 +9,7 @@ import type { AdFormat, FloorMode, Identity } from '../src/types.ts';
 const fixtureHtml = readFileSync(new URL('./live_fixture.html', import.meta.url), 'utf8');
 const savedDetailHtml = readFileSync(new URL('./fixtures/saved-detail.html', import.meta.url), 'utf8');
 const successHtml = readFileSync(new URL('./fixtures/success-instructions.html', import.meta.url), 'utf8');
+const partnerInstructionsHtml = readFileSync(new URL('./fixtures/partner-instructions.html', import.meta.url), 'utf8');
 const publisherId = 'pub-1111111111111111';
 const appId = 'ca-app-pub-1111111111111111~2222222222';
 const unitId = 'ca-app-pub-1111111111111111/3333333003';
@@ -480,6 +481,65 @@ test('success instructions capture the new unit ID despite a retained create hea
   assert.equal(await adapter.waitForUnitId(), receiptUnitId);
   assert.equal(adapter.recoverCreatedId(identity, '脱敏插页200', 'interstitial'), receiptUnitId);
   assert.notEqual(receiptUnitId, appId, '应用的~ID不是广告单元/ID');
+});
+
+test('partner instructions identify the app and capture the exact new ID without a sidebar or SDK guide', async (t) => {
+  const dom = new JSDOM(partnerInstructionsHtml, { url: 'https://admob.google.com/v2/apps/2222222222/adunits/create', pretendToBeVisual: true });
+  t.after(() => dom.window.close());
+  const adapter = new AdMobAdapter(dom.window.document, 100);
+  assert.equal(await adapter.waitForUnitId(), receiptUnitId);
+  assert.equal(adapter.recoverCreatedId(identity, 'partner open', 'app-open'), receiptUnitId);
+  const observed = await adapter.identify();
+  assert.equal(observed.appId, appId); assert.equal(observed.publisherId, publisherId); assert.equal(observed.appName, identity.appName);
+  let verifiedId = '';
+  adapter.verifyById = async (_identity, id) => {
+    verifiedId = id;
+    return { unitId: id, publisherId, appId, name: 'partner open', format: 'app-open', mode: 'partner-bidding', partnerBidding: true, floor: '', currency: '', verified: true };
+  };
+  const result = await adapter.verify(identity, 'app-open', 'partner open', '', 'disabled', true);
+  assert.equal(verifiedId, receiptUnitId); assert.equal(result.verified, true);
+});
+
+test('standard success instructions can identify their explicit app when the create shell has no app header', async (t) => {
+  const dom = new JSDOM(successHtml, { url: 'https://admob.google.com/v2/apps/2222222222/adunits/create', pretendToBeVisual: true });
+  t.after(() => dom.window.close()); dom.window.document.querySelector('nav')!.remove();
+  const adapter = new AdMobAdapter(dom.window.document, 100);
+  assert.equal((await adapter.identify()).appName, identity.appName);
+});
+
+test('standard app-open success receipts accept the observed app-open-ads guide on Android and iOS', async t => {
+  for (const platform of ['android', 'ios']) await t.test(platform, async t => {
+    const source = successHtml.replace('/admob/android/interstitial?hl=', '/admob/' + platform + '/app-open-ads?hl=')
+      .replace('admob_format_interstitial_icon', 'admob_format_app_open_icon').replace('插页式广告植入指南', '开屏广告植入指南');
+    const dom = new JSDOM(source, { url: 'https://admob.google.com/v2/apps/2222222222/adunits/create', pretendToBeVisual: true });
+    t.after(() => dom.window.close()); const adapter = new AdMobAdapter(dom.window.document, 100);
+    assert.equal(await adapter.waitForUnitId(), receiptUnitId);
+    assert.equal(adapter.recoverCreatedId(identity, '脱敏插页200', 'app-open'), receiptUnitId);
+    assert.equal((await adapter.identify()).appId, appId);
+    const guide = dom.window.document.querySelector<HTMLAnchorElement>('a[href*="app-open-ads"]')!;
+    guide.href = 'https://developers.google.com/admob/' + platform + '/app-open-ads-other';
+    assert.throws(() => adapter.recoverCreatedId(identity, '脱敏插页200', 'app-open'), /唯一广告格式/);
+    guide.href = 'https://developers.google.com/admob/' + platform + '/app-open-ads';
+    dom.window.document.querySelector<HTMLImageElement>('img[src*="admob_format"]')!.src = '/images/admob_format_interstitial_icon.png';
+    assert.throws(() => adapter.recoverCreatedId(identity, '脱敏插页200', 'app-open'), /图标与植入指南冲突/);
+  });
+});
+
+test('partner instruction recovery rejects card conflicts, ambiguous IDs and wrong task or app evidence', async (t) => {
+  for (const variant of ['copy', 'duplicate', 'publisher', 'route', 'format', 'page-name', 'task-name']) await t.test(variant, async t => {
+    const dom = new JSDOM(partnerInstructionsHtml, { url: 'https://admob.google.com/v2/apps/2222222222/adunits/create', pretendToBeVisual: true });
+    t.after(() => dom.window.close()); const doc = dom.window.document;
+    const copies = [...doc.querySelectorAll<HTMLElement>('.copy-button')];
+    if (variant === 'copy') copies[1].previousElementSibling!.textContent = unitId;
+    if (variant === 'duplicate') copies[1].parentElement!.append(copies[1].cloneNode(true));
+    if (variant === 'publisher') { copies[1].dataset.value = 'ca-app-pub-9999999999999999/4444444444'; copies[1].previousElementSibling!.textContent = copies[1].dataset.value; }
+    if (variant === 'route') dom.window.history.replaceState({}, '', '/v2/apps/9999999999/adunits/create');
+    if (variant === 'format') doc.querySelector<HTMLImageElement>('img[src*="admob_format"]')!.src = '/images/unknown.png';
+    if (variant === 'page-name') doc.body.insertAdjacentHTML('afterbegin', '<span class="primary-label">另一应用</span>');
+    const adapter = new AdMobAdapter(doc, 100);
+    if (variant === 'page-name') await assert.rejects(adapter.identify(), /应用名称不一致/);
+    else assert.throws(() => adapter.recoverCreatedId(identity, variant === 'task-name' ? 'other' : 'partner open', 'app-open'), /创建完成说明/);
+  });
 });
 
 test('success recovery requires the exact task name, publisher, app and format without navigating', (t) => {

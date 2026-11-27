@@ -44,6 +44,27 @@ function savedWithoutFloor(doc: Document, name: string, unitId = 'ca-app-pub-111
   }
 }
 
+test('saved partner settings read the actual immutable checkbox without clicking it', async t => {
+  for (const variant of ['checked', 'unchecked', 'mixed', 'duplicate', 'editable', 'hidden', 'conflict'] as const) await t.test(variant, async () => {
+    const { dom, doc, adapter, identity, fixture } = await form();
+    try {
+      savedWithoutFloor(doc, 'partner saved');
+      const partner = checkbox(doc, variant !== 'unchecked');
+      partner.control.setAttribute('disabled', ''); partner.control.setAttribute('aria-disabled', 'true');
+      if (variant === 'mixed') partner.control.setAttribute('aria-checked', 'mixed');
+      if (variant === 'duplicate') partner.card.append(partner.control.cloneNode(true));
+      if (variant === 'editable') { partner.control.removeAttribute('disabled'); partner.control.removeAttribute('aria-disabled'); }
+      if (variant === 'hidden') partner.card.hidden = true;
+      if (variant === 'conflict') savedPartner(doc, '已停用');
+      if (variant === 'checked') {
+        const actual = await adapter.verify(identity, 'interstitial', 'partner saved', '', 'disabled', true);
+        assert.equal(actual.partnerBidding, true); assert.equal(actual.verified, true);
+      } else await assert.rejects(adapter.verify(identity, 'interstitial', 'partner saved', '', 'disabled', true), /合作平台出价/);
+      assert.equal(partner.clicks(), 0); assert.equal(fixture.state.clicks.length, 0);
+    } finally { dom.window.close(); }
+  });
+});
+
 test('partner bidding defaults off, is actively disabled when needed, and is rechecked before click', async () => {
   const { dom, doc, adapter, identity, fixture } = await form();
   try {

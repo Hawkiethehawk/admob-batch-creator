@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name         AdMob Batch Creator
 // @namespace    local.admob-batch-creator
-// @version      0.5.10
-// @description  中文 AdMob 六种格式批量创建、并发开页、串行、合作平台出价及核验导出
+// @version      0.6.0
+// @description  中文 AdMob 多应用串行创建、预设组、混合广告类型及核验导出
 // @match        https://admob.google.com/*
 // @match        https://apps.admob.com/*
-// @run-at       document-idle
+// @run-at       document-end
 // @noframes
 // @sandbox      DOM
 // @grant        GM_getValue
@@ -14,16 +14,14 @@
 // @grant        GM_listValues
 // @grant        GM_addValueChangeListener
 // @grant        GM_removeValueChangeListener
-// @grant        GM_openInTab
 // @grant        GM_setClipboard
 // @grant        GM_getTab
 // @grant        GM_saveTab
-// @grant        window.close
 // ==/UserScript==
 
 "use strict";
 (() => {
-  // src/types.ts
+  // workspace:src/types.ts
   var STATUS_ZH = { pending: "待执行", filling: "填表中", submitting: "提交中", verifying: "核验中", success: "成功", failed: "明确失败", uncertain: "结果不确定", "created-unverified": "已创建但配置待核验", exists: "已存在", conflict: "冲突", stopped: "已停止" };
   var FORMAT_ZH = { interstitial: "插页式", "app-open": "开屏", native: "信息流（原生高级广告）", banner: "横幅", rewarded: "激励广告", "rewarded-interstitial": "插页式激励广告" };
   var standardMedia = ["文字、图片和富媒体", "视频"];
@@ -38,7 +36,7 @@
   var REWARD_DEFAULT = { amount: "1", item: "Reward" };
   var MODE_ZH = { manual: "人工指定底价", auto: "由 Google 优化", disabled: "已停用" };
 
-  // src/history.ts
+  // workspace:src/history.ts
   function summarizeBatch(batch) {
     return {
       id: batch.id,
@@ -59,7 +57,7 @@
     return `${((end - start) / 1e3).toFixed(1)} 秒${batch.completedAt ? "" : "（进行中）"}`;
   }
 
-  // src/core.ts
+  // workspace:src/core.ts
   function normalizeDecimal(value) {
     const input = String(value).trim();
     if (!/^[0-9]+(?:\.[0-9]+)?$/.test(input)) {
@@ -232,19 +230,6 @@
     else delete task.finishedAt;
     return task;
   }
-  function recoverTask(task) {
-    if (task.intentAt && !["success", "exists", "created-unverified", "conflict"].includes(task.status)) {
-      task.status = task.actual?.unitId ? "created-unverified" : "uncertain";
-      task.reason = "检测到历史提交意图，先核验平台真实结果，禁止重新提交";
-    } else if (task.status === "submitting" || task.status === "verifying") {
-      task.status = task.actual?.unitId ? "created-unverified" : "uncertain";
-      task.reason = "中断时处于提交或核验阶段，结果待核验";
-    } else if (task.status === "filling") {
-      task.status = "failed";
-      task.reason = "填表阶段中断，尚无提交意图；可由用户重试";
-    }
-    return task;
-  }
   function newId() {
     return globalThis.crypto.randomUUID();
   }
@@ -294,21 +279,32 @@
   function exportCsv(batch, filter = "all") {
     const success = /* @__PURE__ */ new Set(["success", "exists"]);
     const tasks = batch.tasks.filter((task) => filter === "all" || (filter === "success" ? success.has(task.status) : !success.has(task.status)));
-    const records = [["原始行号", "发布商ID", "应用名称", "App ID", "广告位名称", "广告格式", "请求底价模式", "请求底价USD", "实际底价模式", "实际底价", "实际币种", "广告位ID", "状态", "原因", "完成时间", "批次ID", "批次开始时间", "批次结束时间", "批次总耗时"]];
+    const records = [["原始行号", "发布商ID", "应用名称", "App ID", "广告位名称", "广告格式", "请求底价模式", "请求底价USD", "实际底价模式", "实际底价", "实际币种", "广告位ID", "状态", "原因", "完成时间", "批次ID", "批次开始时间", "批次结束时间", "批次总耗时", "请求合作平台出价", "实际合作平台出价", "计划ID", "预设组ID", "预设组名称", "来源预设ID", "来源预设名称", "历史信息核对时间", "历史信息核对说明"]];
     const timing = summarizeBatch(batch);
-    for (const task of tasks) records.push([task.line, batch.identity.publisherId, batch.identity.appName, batch.identity.appId, task.name, FORMAT_ZH[batch.format], batch.partnerBidding ? "不适用（合作平台出价）" : MODE_ZH[batch.mode ?? "manual"], batch.partnerBidding ? "" : task.floor, task.actual?.mode === "partner-bidding" ? "不适用（合作平台出价）" : task.actual?.mode, task.actual?.floor, task.actual?.currency, task.actual?.unitId, STATUS_ZH[task.status], task.reason, task.finishedAt, batch.id, timing.startedAt, timing.completedAt, batchElapsed(timing)]);
+    for (const task of tasks) {
+      const partner = task.partnerBidding ?? batch.partnerBidding ?? false, mode = task.mode ?? batch.mode ?? "manual";
+      records.push([task.line, batch.identity.publisherId, batch.identity.appName, batch.identity.appId, task.name, FORMAT_ZH[task.format ?? batch.format], partner ? "不适用（合作平台出价）" : MODE_ZH[mode], partner ? "" : task.floor, task.actual?.mode === "partner-bidding" ? "不适用（合作平台出价）" : task.actual?.mode, task.actual?.floor, task.actual?.currency, task.actual?.unitId, STATUS_ZH[task.status], task.reason, task.finishedAt, batch.id, timing.startedAt, timing.completedAt, batchElapsed(timing), partner ? "是" : "否", task.actual?.partnerBidding === void 0 ? "未读取" : task.actual.partnerBidding ? "是" : "否", batch.planId, batch.presetGroupId, batch.presetGroupName ?? "未关联预设组", task.presetId, task.presetName ?? "未记录", task.historyCheckedAt, task.historyCheckError]);
+    }
     return `\uFEFF${records.map((row) => row.map(csvCell).join(",")).join("\r\n")}\r
 `;
   }
-  function copyPairs(batch) {
+  function copyDetailedResults(batches) {
     const cell = (value) => {
       const text = spreadsheetText(value);
       return /[\t\r\n"]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
     };
-    return batch.tasks.filter((task) => task.actual?.unitId).map((task) => `${cell(task.name)}	${cell(task.actual.unitId)}`).join("\r\n");
+    const rows = [["应用名称", "广告位类型", "出价方式", "广告位名称", "广告位ID"]];
+    for (const batch of batches) for (const task of batch.tasks) {
+      const actual = task.actual;
+      const valid = !!actual?.unitId && new RegExp("^ca-app-" + batch.identity.publisherId + "/\\d{10}$").test(actual.unitId) && (!actual.appId || actual.appId === batch.identity.appId);
+      const partner = actual?.partnerBidding ?? (actual?.mode === "partner-bidding" ? true : task.partnerBidding ?? batch.partnerBidding ?? false);
+      rows.push([batch.identity.appName, FORMAT_ZH[(valid ? actual?.format : void 0) ?? task.format ?? batch.format] ?? "未知", partner ? "bidding" : "waterfall", (valid ? actual?.name : void 0) ?? task.name, valid ? actual.unitId : ""]);
+    }
+    if (rows.length === 1) throw new Error("没有可复制的任务记录");
+    return rows.map((row) => row.map(cell).join("	")).join("\r\n");
   }
 
-  // src/adapter.ts
+  // workspace:src/adapter.ts
   var ZH = {
     gridLabel: ["广告单元"],
     publisher: ["发布商 ID", "发布商ID"],
@@ -376,9 +372,9 @@
     }
   };
   var txt = (e) => (e?.textContent ?? "").replace(/\s+/g, " ").trim();
-  function fieldText(element2, preserveWhitespace = false) {
-    if (!element2) return "";
-    const copy = element2.cloneNode(true);
+  function fieldText(element, preserveWhitespace = false) {
+    if (!element) return "";
+    const copy = element.cloneNode(true);
     for (const icon of copy.querySelectorAll("help-tooltip-icon, material-icon, .material-icons, .material-icons-extended")) icon.remove();
     const value = copy.textContent || "";
     return (preserveWhitespace ? value : value.replace(/\s+/g, " ")).trim();
@@ -398,9 +394,9 @@
   function visible(e) {
     if (!e.isConnected || e.closest('[hidden],[aria-hidden="true"],inert')) return false;
     const view = e.ownerDocument.defaultView;
-    for (let node = e; node; node = node.parentElement) {
-      const style = view?.getComputedStyle(node);
-      if (style?.display === "none" || style?.visibility === "hidden" || style?.visibility === "collapse") return false;
+    for (let node2 = e; node2; node2 = node2.parentElement) {
+      const style2 = view?.getComputedStyle(node2);
+      if (style2?.display === "none" || style2?.visibility === "hidden" || style2?.visibility === "collapse") return false;
     }
     return true;
   }
@@ -544,6 +540,140 @@
       this.doc = doc;
       this.timeout = timeout;
     }
+    applicationsPage() {
+      if (!/^\/v2\/apps\/list\/?$/.test(this.doc.location.pathname)) throw new AdapterError("IDENTITY", "请进入“所有应用”页面识别应用");
+      const grid = one(elements(this.doc, '[role="grid"][aria-label="应用"]'), "应用列表");
+      const apps = elements(grid, '.particle-table-row[role="row"]').map((row) => {
+        const idCell = row.querySelector('ess-cell[essfield="app_mgmt_external_id"]');
+        const ids = [...new Set(fieldText(idCell).replace(/\s/g, "").match(/ca-app-pub-\d{16}~\d{10}/g) || [])];
+        if (ids.length !== 1) throw new AdapterError("IDENTITY", "应用行缺少唯一显式 App ID");
+        const match = ids[0].match(APP_RX);
+        const nameCell = row.querySelector('ess-cell[essfield="app_mgmt_app"]');
+        const appName = fieldText(nameCell?.querySelector(".primary-label-text,.primary-label"), true);
+        if (!appName) throw new AdapterError("IDENTITY", "应用行缺少应用名称");
+        const storeId = fieldText(row.querySelector('ess-cell[essfield="app_mgmt_store_id"]'), true);
+        const platform = fieldText(nameCell?.querySelector(".secondary-label"));
+        const publisherId = "pub-" + match[1];
+        const link = row.querySelector('a[href*="/adunits/list"]');
+        if (link) {
+          const url = new URL(link.getAttribute("href"), this.doc.location.href);
+          if (url.origin !== this.doc.location.origin || url.pathname !== "/v2/apps/" + match[2] + "/adunits/list" || url.searchParams.has("pub") && url.searchParams.get("pub") !== publisherId) throw new AdapterError("IDENTITY", "应用行的 App ID 与广告单元入口冲突");
+        }
+        return { publisherId, appId: ids[0], appName, currency: "USD", evidence: ["所有应用列表中的显式 App ID、名称和包名"], storeId, platform };
+      });
+      if (new Set(apps.map((app) => app.appId)).size !== apps.length) throw new AdapterError("IDENTITY", "当前页出现重复 App ID");
+      const pubs = new Set(apps.map((app) => app.publisherId));
+      const selectedPublisher = new URL(this.doc.location.href).searchParams.get("pub");
+      if (selectedPublisher) {
+        if (!PUBLISHER_RX.test(selectedPublisher)) throw new AdapterError("IDENTITY", "当前发布商参数无效");
+        pubs.add(selectedPublisher);
+      }
+      if (pubs.size !== 1) throw new AdapterError("IDENTITY", "应用列表发布商缺失或不一致");
+      const next = one(elements(this.doc, '.pager-buttons material-button.next[aria-label="转到下一页"], .pager-buttons button.next[aria-label="转到下一页"]'), "应用列表分页");
+      const page = txt(next.parentElement?.parentElement).match(/第\s*(\d+)\s*-\s*(\d+)\s*行[，,]\s*共\s*(\d+)\s*行/);
+      if (!page) throw new AdapterError("STRUCTURE", "应用列表缺少明确的分页总数");
+      const start = Number(page[1]), end = Number(page[2]), total = Number(page[3]);
+      if (!Number.isSafeInteger(total) || total < 0 || end > total || start > end || total > 0 && start < 1) throw new AdapterError("STRUCTURE", "应用分页范围无效");
+      return { start, end, total, apps, publisherId: [...pubs][0] };
+    }
+    readApplications() {
+      const page = this.applicationsPage();
+      return {
+        publisherId: page.publisherId,
+        apps: page.apps,
+        total: page.total,
+        complete: page.apps.length === page.total && (page.total === 0 || page.start === 1 && page.end === page.total)
+      };
+    }
+    async scanApplications() {
+      const original = this.doc.location.href;
+      let initial = await this.wait(() => {
+        try {
+          return this.applicationsPage();
+        } catch (error) {
+          if (!/^\/v2\/apps\/list\/?$/.test(this.doc.location.pathname)) throw error;
+          return void 0;
+        }
+      }, "等待所有应用列表");
+      const control = (kind) => one(elements(this.doc, ".pager-buttons material-button." + kind + ", .pager-buttons button." + kind).filter(enabled), "应用列表分页 " + kind);
+      const stillHere = () => {
+        if (this.doc.location.href !== original) throw new AdapterError("IDENTITY", "扫描期间页面已切换，停止读取应用");
+      };
+      const settled = async (start, previous = "") => {
+        let fingerprint = "", observedAt = 0;
+        return this.wait(() => {
+          stillHere();
+          const page2 = this.applicationsPage();
+          if (page2.publisherId !== initial.publisherId || page2.total !== initial.total) throw new AdapterError("IDENTITY", "扫描期间发布商或筛选结果发生变化，请重新识别");
+          const ids = page2.apps.map((app) => app.appId).join("|");
+          if (page2.start !== start || page2.apps.length !== (page2.total ? page2.end - page2.start + 1 : 0) || ids === previous) {
+            fingerprint = "";
+            return void 0;
+          }
+          if (fingerprint !== ids) {
+            fingerprint = ids;
+            observedAt = Date.now();
+            return void 0;
+          }
+          return Date.now() - observedAt >= 200 ? page2 : void 0;
+        }, "等待应用分页内容");
+      };
+      if (initial.total === 0) return { publisherId: initial.publisherId, apps: [], total: 0, complete: true };
+      if (initial.start !== 1) {
+        const previous = initial.apps.map((app) => app.appId).join("|");
+        click(control("first"), "返回应用列表第一页");
+        initial = await settled(1, previous);
+      } else initial = await settled(1);
+      const apps = /* @__PURE__ */ new Map();
+      let page = initial;
+      for (let count = 0; count < 1e3; count++) {
+        stillHere();
+        for (const app of page.apps) {
+          if (apps.has(app.appId)) throw new AdapterError("STRUCTURE", "跨页应用重复，不能确认完整应用列表");
+          apps.set(app.appId, app);
+        }
+        if (page.end === page.total) break;
+        const nextStart = page.end + 1, previous = page.apps.map((app) => app.appId).join("|");
+        click(control("next"), "读取下一页应用");
+        page = await settled(nextStart, previous);
+      }
+      if (apps.size !== initial.total) throw new AdapterError("STRUCTURE", "应用未全部读取，请重新识别");
+      stillHere();
+      if (page.start !== 1) {
+        const previous = page.apps.map((app) => app.appId).join("|");
+        click(control("first"), "恢复应用列表第一页");
+        await settled(1, previous);
+      }
+      return { publisherId: initial.publisherId, apps: [...apps.values()], total: initial.total, complete: true };
+    }
+    async openApplication(target, from) {
+      const match = target.appId.match(APP_RX);
+      if (!match || target.publisherId !== "pub-" + match[1]) throw new AdapterError("IDENTITY", "目标应用身份无效");
+      const current = routeAppId(this.doc), selectedPublisher = new URL(this.doc.location.href).searchParams.get("pub");
+      if (selectedPublisher && selectedPublisher !== target.publisherId) throw new AdapterError("IDENTITY", "当前账号与目标发布商不一致");
+      if (from && (from.publisherId !== target.publisherId || current !== from.appId.split("~")[1])) throw new AdapterError("IDENTITY", "页面已离开上一个应用，停止自动切换");
+      if (!from && current && current !== match[2]) throw new AdapterError("IDENTITY", "当前应用与计划起点不一致，请从所有应用页启动");
+      if (!current && !/^\/v2\/apps\/list\/?$/.test(this.doc.location.pathname)) throw new AdapterError("IDENTITY", "当前页面不是可确认的应用列表");
+      if (current !== match[2]) {
+        await this.routeWithinDocument(
+          "/v2/apps/" + match[2] + "/settings?pub=" + target.publisherId,
+          () => appIdText(this.doc) === target.appId && appNameFromPage(this.doc) === target.appName,
+          "核对目标应用的显式 App ID",
+          this.timeout,
+          true
+        );
+        const observed = await this.identify();
+        if (observed.appId !== target.appId || observed.publisherId !== target.publisherId) throw new AdapterError("IDENTITY", "应用设置中的身份与目标不一致");
+      }
+      const path = "/v2/apps/" + match[2] + "/adunits/list?pub=" + target.publisherId;
+      await this.routeWithinDocument(path, () => {
+        if (!this.identityListReady()) return false;
+        return appNameFromPage(this.doc) === target.appName;
+      }, "打开计划中的应用", this.timeout, true);
+      const identity = await this.identify();
+      if (identity.publisherId !== target.publisherId || identity.appId !== target.appId || identity.appName !== target.appName) throw new AdapterError("IDENTITY", "目标应用的实际身份与预览不一致");
+      return identity;
+    }
     sleep(ms) {
       return new Promise((resolve) => this.doc.defaultView.setTimeout(resolve, ms));
     }
@@ -602,22 +732,72 @@
       } catch {
       }
     }
+    identityListReady() {
+      if (!this.onListRoute() || this.activeForm()) return false;
+      if (this.grid() || elements(this.doc, 'material-button,button,[role="button"]').some((control) => sameLabel(accessibleName(control), ZH.add) || sameLabel(fieldText(control), ZH.add))) return true;
+      const main2 = this.doc.querySelector('main,[role="main"]');
+      return !!main2 && elements(main2, "h1,h2,h3,p,div,span").some((element) => sameLabel(fieldText(element), ["创建广告单元以展示广告"])) && elements(main2, 'material-button,button,[role="button"]').filter((control) => sameLabel(accessibleName(control), ["开始"]) || sameLabel(fieldText(control), ["开始"])).length === 1;
+    }
+    async identityFromSettings(app, appName) {
+      const manual = "当前列表没有可核对的广告位 ID；请打开“应用设置”点击“重新识别”，再返回广告单元页面";
+      const loc = this.doc.location;
+      const original = loc.href;
+      const originalState = this.doc.defaultView.history.state;
+      const target = new URL(`/v2/apps/${app}/settings`, original);
+      target.search = loc.search;
+      const linked = elements(this.doc, 'material-list-item[href],a[href],[role="link"][href]').some((link) => {
+        try {
+          const url = new URL(link.getAttribute("href"), original);
+          return url.origin === loc.origin && url.pathname === target.pathname && /应用设置/.test(accessibleName(link) + fieldText(link));
+        } catch {
+          return false;
+        }
+      });
+      if (!this.canRouteWithinDocument() || !this.identityListReady() || !linked) throw new AdapterError("IDENTITY", manual);
+      let value;
+      try {
+        await this.routeWithinDocument(target.href, () => {
+          const name = appNameFromPage(this.doc);
+          if (!name) return false;
+          if (name !== appName) throw new AdapterError("IDENTITY", "应用设置页的应用名称发生变化，请重新识别当前应用");
+          value = appIdText(this.doc);
+          if (!value) return false;
+          if (value.match(APP_RX)?.[2] !== app) throw new AdapterError("IDENTITY", "当前 App ID 与当前应用路由不一致");
+          return true;
+        }, "读取应用设置中的 App ID", this.timeout, true);
+      } catch (error) {
+        if (error instanceof AdapterError && error.code === "TIMEOUT") throw new AdapterError("IDENTITY", manual);
+        throw error;
+      } finally {
+        if (loc.href === target.href) {
+          this.doc.defaultView.history.replaceState(originalState, "", original);
+          await this.routeWithinDocument(original, () => this.identityListReady(), "返回当前应用的广告单元页面", this.timeout, true);
+        }
+      }
+      return value;
+    }
     async identify() {
       const loc = this.doc.location;
       if (loc && /accounts\.google\.com$/.test(loc.hostname)) throw new AdapterError("LOGIN", "登录已失效，请在原浏览器恢复登录");
       const app = routeAppId(this.doc);
       if (!app) throw new AdapterError("IDENTITY", "当前 URL 中没有可确认的应用路由；请进入目标应用的广告单元页面");
       const snapshot = await this.wait(() => {
-        const appName2 = appNameFromPage(this.doc);
+        if (routeAppId(this.doc) !== app) throw new AdapterError("IDENTITY", "识别期间应用已切换，请重新识别当前应用");
+        const receipt = this.creationReceipt();
+        const pageName = appNameFromPage(this.doc);
+        if (receipt && pageName && receipt.appName !== pageName) throw new AdapterError("IDENTITY", "创建完成说明与当前页面的应用名称不一致");
+        const appName2 = pageName || receipt?.appName;
         if (!appName2) return void 0;
         const appIdTextValue2 = appIdText(this.doc);
         const unit2 = firstUnit(this.doc);
         const cached2 = (this.onCreateRoute() ? this.openingIdentity : void 0) ?? this.identityFromSession(app);
         const cacheUsable = !!cached2 && cached2.appName === appName2 && cached2.appId.endsWith(`~${app}`);
-        if (!appIdTextValue2 && !unit2 && !cacheUsable) return void 0;
+        if (!appIdTextValue2 && !unit2 && !cacheUsable && !this.identityListReady()) return void 0;
         return { appName: appName2, appIdTextValue: appIdTextValue2, unit: unit2, cached: cacheUsable ? cached2 : void 0 };
       }, "等待当前应用身份");
-      const { appName, appIdTextValue, unit, cached } = snapshot;
+      const { appName, unit, cached } = snapshot;
+      let { appIdTextValue } = snapshot;
+      if (!appIdTextValue && !unit && !cached) appIdTextValue = await this.identityFromSettings(app, appName);
       let publisherId;
       let appId;
       if (appIdTextValue) {
@@ -651,6 +831,7 @@
           "底价币种采用用户已确定的批次 USD 配置，不代表页面字段实测币种"
         ]
       };
+      if (routeAppId(this.doc) !== app || (appNameFromPage(this.doc) || this.creationReceipt()?.appName) !== appName) throw new AdapterError("IDENTITY", "识别期间应用已切换，请重新识别当前应用");
       this.saveIdentity(identity, app);
       return identity;
     }
@@ -691,16 +872,17 @@
       return this.doc.location.protocol === "https:" && ["admob.google.com", "apps.admob.com"].includes(this.doc.location.hostname);
     }
     async routeWithinDocument(path, ready, step, timeout = 4e3, replace = false) {
-      if (!this.canRouteWithinDocument() || !/^\/v2\/apps\/\d{10}\/adunits\/(?:list|\d{10}\/edit)$/.test(path)) {
+      const target = new URL(path, this.doc.location.href);
+      if (!this.canRouteWithinDocument() || target.origin !== this.doc.location.origin || !/^\/v2\/apps\/\d{10}\/(?:settings|adunits\/(?:list|\d{10}\/edit))\/?$/.test(target.pathname)) {
         throw new AdapterError("STRUCTURE", "不能导航到未经核对的应用或广告单元路径");
       }
       const view = this.doc.defaultView;
-      if (view.location.pathname !== path) {
-        if (replace) view.history.replaceState(view.history.state, "", path);
-        else view.history.pushState(view.history.state, "", path);
+      if (view.location.href !== target.href) {
+        if (replace) view.history.replaceState(view.history.state, "", target.href);
+        else view.history.pushState(view.history.state, "", target.href);
       }
       view.dispatchEvent(new view.PopStateEvent("popstate", { state: view.history.state }));
-      await this.wait(() => view.location.pathname === path && ready(), step, timeout);
+      await this.wait(() => view.location.href === target.href && ready(), step, timeout);
     }
     targetListApp(expected) {
       const current = routeAppId(this.doc);
@@ -714,7 +896,8 @@
       return app;
     }
     listReady(app) {
-      if (!this.onListRoute() || routeAppId(this.doc) !== app || !this.grid()) return false;
+      if (!this.onListRoute() || routeAppId(this.doc) !== app) return false;
+      if (!this.grid()) return this.identityListReady();
       if (elements(this.doc, "format-creator, .instructions-container .instructions").length || elements(this.doc, "h1,h2").some((heading) => /^(创建|修改)广告单元/.test(fieldText(heading))) || elements(this.doc, 'div.header[aria-label="广告单元 ID"], [role="heading"][aria-label="广告单元 ID"]').length) return false;
       const add = elements(this.doc, 'material-button,button,[role="button"]').filter((control) => sameLabel(accessibleName(control), ZH.add) || sameLabel(fieldText(control), ZH.add));
       if (add.length > 1) one(add, "添加广告单元入口");
@@ -777,18 +960,18 @@
     }
     savedField(label) {
       const values = [];
-      const readableReferencedDescription = (element2) => {
-        if (!element2.isConnected || !element2.matches(".panel-description") || element2.closest("[hidden],inert")) return false;
-        for (let node = element2; node; node = node.parentElement) {
-          if (node !== element2 && node.getAttribute("aria-hidden") === "true") return false;
-          const style = element2.ownerDocument.defaultView?.getComputedStyle(node);
-          if (style?.display === "none" || style?.visibility === "hidden" || style?.visibility === "collapse") return false;
+      const readableReferencedDescription = (element) => {
+        if (!element.isConnected || !element.matches(".panel-description") || element.closest("[hidden],inert")) return false;
+        for (let node2 = element; node2; node2 = node2.parentElement) {
+          if (node2 !== element && node2.getAttribute("aria-hidden") === "true") return false;
+          const style2 = element.ownerDocument.defaultView?.getComputedStyle(node2);
+          if (style2?.display === "none" || style2?.visibility === "hidden" || style2?.visibility === "collapse") return false;
         }
         return true;
       };
-      const add = (element2, explicitlyReferenced = false) => {
-        if (!element2 || !(visible(element2) || explicitlyReferenced && readableReferencedDescription(element2))) return;
-        const value = fieldText(element2, label === "广告单元名称");
+      const add = (element, explicitlyReferenced = false) => {
+        if (!element || !(visible(element) || explicitlyReferenced && readableReferencedDescription(element))) return;
+        const value = fieldText(element, label === "广告单元名称");
         if (!value) return;
         if (label === "广告单元 ID") {
           const ids = [...new Set(value.match(/ca-app-pub-\d{16}\/\d{10}/g) || [])];
@@ -1065,7 +1248,7 @@
         return creators[0];
       }
       if (this.formatCards().length) return void 0;
-      const title = elements(this.doc, "h1,h2").find((e) => /创建广告单元/.test(txt(e)));
+      const title = elements(this.doc, "h1,h2").find((e) => /^创建广告单元$/.test(txt(e)));
       if (title) return title.closest('main,[role="main"],form') || this.doc.body;
       return void 0;
     }
@@ -1116,16 +1299,25 @@
     }
     assertSavedPartnerBidding(expected, actual) {
       let value;
+      let checked;
       try {
         value = this.savedField("合作平台出价");
+        if (/\/adunits\/\d{10}\/edit\/?$/.test(this.doc.location.pathname) && !this.activeForm()) {
+          const control = this.partnerCheckbox(this.doc.body);
+          if (control && !enabled(control)) checked = this.partnerChecked(control);
+        }
       } catch (error) {
         if (error instanceof AdapterError) error.actual = { ...actual, ...error.actual };
         throw error;
       }
-      const enabled2 = value && sameLabel(value, ["已启用", "启用", "是"]);
-      const disabled = value && sameLabel(value, ["已停用", "停用", "未启用", "否"]);
-      if (enabled2 || disabled) actual.partnerBidding = !!enabled2;
-      if (value !== void 0 && !enabled2 && !disabled || actual.partnerBidding !== void 0 && actual.partnerBidding !== expected || expected && actual.partnerBidding === void 0) {
+      const summaryEnabled = value && sameLabel(value, ["已启用", "启用", "是"]);
+      const summaryDisabled = value && sameLabel(value, ["已停用", "停用", "未启用", "否"]);
+      if (summaryEnabled || summaryDisabled) actual.partnerBidding = !!summaryEnabled;
+      if (checked !== void 0) {
+        if (actual.partnerBidding !== void 0 && actual.partnerBidding !== checked) throw new AdapterError("VERIFY", "保存后合作平台出价摘要与复选框冲突，保留 ID 待核验", true, actual);
+        actual.partnerBidding = checked;
+      }
+      if (value !== void 0 && !summaryEnabled && !summaryDisabled || actual.partnerBidding !== void 0 && actual.partnerBidding !== expected || expected && actual.partnerBidding === void 0) {
         throw new AdapterError("VERIFY", "保存后合作平台出价状态缺失、无法识别或与请求不一致，保留 ID 待核验", true, actual);
       }
     }
@@ -1214,7 +1406,7 @@
     async selectFormat(format, identity) {
       if (!this.onCreateRoute() || !this.formatCards().length) {
         await this.home(identity);
-        const add = elements(this.doc, 'material-button[aria-label="添加广告单元"], [role="button"][aria-label="添加广告单元"]');
+        const add = elements(this.doc, 'material-button,button,[role="button"]').filter((control) => sameLabel(accessibleName(control), ZH.add) || sameLabel(fieldText(control), ZH.add) || !this.grid() && (sameLabel(accessibleName(control), ["开始"]) || sameLabel(fieldText(control), ["开始"])));
         click(one(add, "添加广告单元"), "添加广告单元");
         await this.wait(() => this.formatCards().length > 0, "等待广告格式选择");
       }
@@ -1433,7 +1625,9 @@
       return actual;
     }
     creationReceipt() {
-      const instructionScopes = elements(this.doc, ".instructions-container .instructions").filter((scope2) => elements(scope2, "ol > li").some((li) => /请使用下面的广告单元\s*ID\s*来集成代码/.test(txt(li))));
+      const standard = /请使用下面的广告单元\s*ID\s*来集成代码/;
+      const partner = /使用以下详细信息在中介平台上映射您的\s*AdMob\s*广告单元/;
+      const instructionScopes = elements(this.doc, ".instructions-container .instructions, material-dialog.instructions-dialog .instructions").filter((scope2) => elements(scope2, "ol > li").some((li) => standard.test(txt(li)) || partner.test(txt(li))));
       if (!instructionScopes.length) return void 0;
       const fail = (message) => {
         throw new AdapterError("VERIFY", "创建完成说明：" + message);
@@ -1441,13 +1635,13 @@
       if (instructionScopes.length !== 1) return fail("出现多个成功说明区域，不能确认本次广告单元");
       const scope = instructionScopes[0];
       const rows = elements(scope, "ol > li");
-      const unitRows = rows.filter((li) => /请使用下面的广告单元\s*ID\s*来集成代码/.test(txt(li)));
+      const partnerRows = rows.filter((li) => partner.test(txt(li)));
+      const unitRows = rows.filter((li) => standard.test(txt(li)));
       const appRows = rows.filter((li) => /使用下面这个应用\s*ID\s*完成/.test(txt(li)));
-      if (unitRows.length !== 1 || appRows.length !== 1) return fail("应用 ID 或广告单元 ID 的说明行不唯一");
-      const card = (row) => {
-        const copies = elements(row, "div.copy-button[data-value]");
-        if (copies.length !== 1) return fail("说明行的复制 ID 控件不唯一");
-        const copy = copies[0];
+      const isPartner = partnerRows.length > 0;
+      if (isPartner ? partnerRows.length !== 1 || unitRows.length > 0 || appRows.length > 0 : unitRows.length !== 1 || appRows.length !== 1) return fail("应用 ID 或广告单元 ID 的说明行不唯一");
+      const copyIn = (row) => one(elements(row, "div.copy-button[data-value]"), "创建完成说明复制 ID");
+      const card = (copy) => {
         const value = copy.previousElementSibling;
         const id = copy.getAttribute("data-value") || "";
         if (!value || !visible(value) || txt(value) !== id) return fail("复制 ID 与相邻可见文字不一致");
@@ -1455,22 +1649,37 @@
         if (images.length !== 1 || !images[0].getAttribute("alt")?.trim()) return fail("ID 卡片缺少唯一名称");
         return { id, name: images[0].getAttribute("alt"), image: images[0] };
       };
-      const unit = card(unitRows[0]);
-      const app = card(appRows[0]);
+      let appCopy, unitCopy;
+      if (isPartner) {
+        const row = partnerRows[0];
+        if (!/AdMob应用ID/.test(compact(txt(row))) || !/AdMob广告单元ID/.test(compact(txt(row)))) return fail("合作平台出价说明缺少 ID 标签");
+        const copies = elements(row, "div.copy-button[data-value]");
+        const apps = copies.filter((copy) => APP_RX.test(copy.getAttribute("data-value") || ""));
+        const units = copies.filter((copy) => UNIT_RX.test(copy.getAttribute("data-value") || ""));
+        if (copies.length !== 2 || apps.length !== 1 || units.length !== 1) return fail("合作平台出价说明中的应用 ID 或广告单元 ID 不唯一");
+        appCopy = apps[0];
+        unitCopy = units[0];
+      } else {
+        appCopy = copyIn(appRows[0]);
+        unitCopy = copyIn(unitRows[0]);
+      }
+      const unit = card(unitCopy);
+      const app = card(appCopy);
       const unitMatch = unit.id.match(UNIT_RX);
       const appMatch = app.id.match(APP_RX);
       if (!unitMatch || !appMatch) return fail("应用 ID 与广告单元 ID 类型或格式不正确");
       if (unitMatch[1] !== appMatch[1] || routeAppId(this.doc) !== appMatch[2]) return fail("发布商或应用与当前应用路由不一致");
       const formats = /* @__PURE__ */ new Set();
-      for (const link of elements(unitRows[0], "a[href]")) {
+      for (const link of elements(isPartner ? partnerRows[0] : unitRows[0], "a[href]")) {
         const url = new URL(link.getAttribute("href"), this.doc.location.href);
         if (url.hostname !== "developers.google.com") continue;
-        const match = url.pathname.match(/^\/admob\/(?:android|ios)\/(banner|interstitial|rewarded-interstitial|rewarded|app-open|native)(?:\/|$)/);
-        if (match) formats.add(match[1]);
+        const match = url.pathname.match(/^\/admob\/(?:android|ios)\/(banner|interstitial|rewarded-interstitial|rewarded|app-open(?:-ads)?|native)(?:\/|$)/);
+        if (match) formats.add(match[1] === "app-open-ads" ? "app-open" : match[1]);
       }
-      if (formats.size !== 1) return fail("广告单元植入指南未明确对应唯一广告格式");
-      const format = [...formats][0];
       const iconFormat = (unit.image.getAttribute("src") || "").match(/admob_format_(banner|interstitial|rewarded_interstitial|rewarded-interstitial|rewarded|app_open|app-open|native)_icon/);
+      if (isPartner && iconFormat) formats.add(iconFormat[1].replaceAll("_", "-"));
+      if (formats.size !== 1) return fail("广告单元说明未明确对应唯一广告格式");
+      const format = [...formats][0];
       if (iconFormat && iconFormat[1].replaceAll("_", "-") !== format) return fail("广告格式图标与植入指南冲突");
       return { unitId: unit.id, appId: app.id, publisherId: `pub-${unitMatch[1]}`, name: unit.name, appName: app.name, format };
     }
@@ -1549,761 +1758,13 @@
     }
   };
 
-  // src/protocol.ts
-  function reportBelongs(report, task, workerId) {
-    return !!report.assignmentId && task.workerId === workerId && report.workerId === workerId && report.assignmentId === task.assignmentId && report.taskId === task.id;
-  }
-  function mayRetry(task) {
-    return task.status === "failed" && !task.intentAt && !task.actual?.unitId && task.attempts < 3;
-  }
-  function needsVerification(task) {
-    return !!task.intentAt || ["uncertain", "created-unverified", "submitting", "verifying"].includes(task.status);
-  }
-  function canDispatch(batch, busy) {
-    return batch.phase === "running" && busy < (batch.execution === "tabs" ? batch.concurrency : 1);
-  }
-  function canSubmitPrepared(batch, task) {
-    if (!batch || batch.phase !== "running" || !batch.tasks.some((row) => row.id === task.id && row.assignmentId === task.assignmentId && row.workerId === task.workerId)) return false;
-    if (batch.execution !== "tabs" || batch.canaryPassed) return true;
-    const first = batch.tasks.find((row) => !["success", "exists", "failed", "conflict", "stopped"].includes(row.status));
-    return first?.id === task.id;
-  }
-  function canRecoverUnsubmitted(job, batch, command, journal) {
-    const task = batch.tasks.find((task2) => task2.id === job.task.id);
-    return job.kind === "create" && batch.id === job.batch.id && batch.identity.publisherId === job.batch.identity.publisherId && batch.identity.appId === job.batch.identity.appId && command.job?.assignmentId === job.assignmentId && command.job.workerId === job.workerId && !!task && task.assignmentId === job.assignmentId && task.workerId === job.workerId && ["pending", "filling", "uncertain"].includes(task.status) && !task.intentAt && !task.actual && !command.grant && journal?.state === "filling" && journal.assignmentId === job.assignmentId && journal.taskId === task.id && journal.batchId === batch.id;
-  }
-
-  // src/panel.ts
-  var STYLE = `
-:host{all:initial;color-scheme:light;font-family:system-ui,"Microsoft YaHei",sans-serif;font-size:13px;line-height:1.5;color:#192331}
-*{box-sizing:border-box}button,input,select,textarea{font:inherit}button{cursor:pointer;border:1px solid #c3cddd;border-radius:6px;background:#fff;color:#253751;padding:6px 10px;min-height:32px}button:hover:not(:disabled){background:#eef4ff;border-color:#6d8cb8}button:disabled{opacity:.45;cursor:not-allowed}button.primary{background:#155db4;color:white;border-color:#155db4}button.danger{color:#b42318}input,select,textarea{border:1px solid #c3cddd;border-radius:5px;background:#fff;color:#192331;padding:6px;max-width:100%}input:disabled,select:disabled,textarea:disabled{background:#edf1f5;color:#667386}input[type=checkbox]{width:16px;height:16px;margin:0;flex-shrink:0}input:focus-visible,button:focus-visible,select:focus-visible,textarea:focus-visible,summary:focus-visible{outline:2px solid #2a71ca;outline-offset:2px}h2,h3,p{margin:0}h2{font-size:15px}h3{font-size:13px;margin-bottom:7px}section{padding:12px 14px;border-bottom:1px solid #e1e7ef}.shell{position:fixed;right:16px;top:72px;z-index:2147483647;width:min(650px,calc(100vw - 32px));max-height:calc(100vh - 88px);border:1px solid #bac9dc;border-radius:10px;background:white;box-shadow:0 8px 36px #12263f33;overflow:hidden}.head{display:flex;align-items:center;gap:10px;padding:10px 14px;background:#f1f6fc;border-bottom:1px solid #d5e1ef}.head h2{flex:1}.head small{font-size:11px;font-weight:normal;color:#526884}.body{overflow:auto;max-height:calc(100vh - 145px);overscroll-behavior:contain}.shell.collapsed{width:260px}.shell.collapsed .body{display:none}.row,.actions{display:flex;align-items:center;gap:7px;flex-wrap:wrap}.config{display:grid;grid-template-columns:1fr 1fr;gap:9px}.field{display:flex;flex-direction:column;gap:4px}.field.full{grid-column:1/-1}.field select{width:100%}.muted{color:#596b80;font-size:12px}.warning{color:#865300;background:#fff8df;border:1px solid #f0dea0;border-radius:6px;padding:8px;margin-top:8px}.notice{white-space:pre-wrap;overflow-wrap:anywhere;background:#edf4ff;color:#244f84;border-radius:6px;padding:8px;margin-bottom:8px}.notice:empty{display:none}.identity{display:grid;grid-template-columns:102px 1fr;gap:4px 10px;margin:8px 0}.identity dt{color:#566a83}.identity dd{margin:0;overflow-wrap:anywhere;font-family:inherit}.identity dd.code{font-family:ui-monospace,Consolas,monospace}.identity-state{white-space:pre-wrap;color:#865300}.table-scroll{overflow:auto;margin:8px 0;max-height:260px}table{border-collapse:collapse;width:100%;font-size:12px}th,td{border:1px solid #d9e1eb;padding:5px;vertical-align:middle}th{background:#f1f5fa;text-align:center;font-weight:600;position:sticky;top:0;z-index:1}.input-table th:nth-child(1){width:42px}.input-table th:nth-child(2){width:47%}.input-table th:nth-child(3){width:125px}.input-table td:first-child,.input-table td:last-child{text-align:center}.input-table input{width:100%;min-width:100px;padding:5px}.input-table input[aria-invalid=true]{border-color:#d14438;background:#fff8f7}.input-table .error-row td{text-align:left;color:#a52c22;background:#fff6f3}.input-table .error-row[hidden]{display:none}.input-table .error-row td span{font-weight:600}.result-table{min-width:670px}.result-table td:nth-child(1),.result-table td:nth-child(3),.result-table td:nth-child(4),.result-table td:nth-child(5){text-align:center}.result-table td:nth-child(2),.result-table td:last-child{text-align:left;white-space:normal;overflow-wrap:anywhere}.result-table td:nth-child(6){text-align:center;font-family:ui-monospace,Consolas,monospace}.badge{display:inline-block;border-radius:4px;padding:2px 5px;background:#edf1f6;color:#40516b;white-space:nowrap}.badge.good{background:#e5f5ec;color:#17633d}.badge.bad{background:#fff0e9;color:#9c3d19}.checks{list-style:none;padding:0;margin:7px 0}.checks li{display:flex;gap:6px;margin:4px 0;align-items:flex-start}.check-ok{color:#17633d}.check-bad{color:#a34122}.confirm{display:flex;gap:8px;align-items:flex-start;margin:10px 0}.confirm input{margin-top:3px}.log{max-height:180px;overflow:auto;background:#f5f7fa;padding:8px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px;border-radius:5px}.log:empty::before{content:"暂无执行日志";color:#627188}.summary{font-size:12px;color:#4e6581;margin:6px 0}.paste{width:100%;min-height:80px;resize:vertical;font-family:ui-monospace,Consolas,"Microsoft YaHei",monospace}.spacer{margin-top:9px}summary{cursor:pointer;color:#385c88}.file{max-width:245px;font-size:12px}.empty{text-align:center;padding:16px;color:#63768e}.footer{font-size:11px;color:#627188;padding:8px 14px}.mode-note{min-height:18px}.batch-meta{overflow-wrap:anywhere}.error-cell{max-width:220px}@media(max-width:560px){.shell{right:8px;top:40px;width:calc(100vw - 16px);max-height:calc(100vh - 48px)}.body{max-height:calc(100vh - 105px)}.config{grid-template-columns:1fr}.identity{grid-template-columns:88px 1fr}.head small{display:none}}
-`;
-  function element(tag, text, className) {
-    const node = document.createElement(tag);
-    if (text !== void 0) node.textContent = text;
-    if (className) node.className = className;
-    return node;
-  }
-  var PREVIEW_STYLE = `
-.prefix-switch,.bidding-option{display:inline-flex;align-items:center;gap:7px;cursor:pointer}
-.input-table input[readonly]{background:#f1f5fa;color:#324c6b}
-.creation-preview{width:min(790px,calc(100vw - 32px));max-height:calc(100vh - 48px);padding:18px 20px;border:1px solid #bac9dc;border-radius:10px;color:#192331;background:white;box-shadow:0 12px 44px #12263f44}
-.creation-preview::backdrop{background:#12263f80}
-.creation-preview .table-scroll{max-height:min(45vh,380px);margin:12px 0}
-.creation-preview td{overflow-wrap:anywhere}
-.creation-preview th:first-child{min-width:140px}
-.preview-actions{justify-content:flex-end}
-.run-feedback{position:sticky;top:0;z-index:3;padding:8px 14px;background:white;border-bottom:1px solid #d5e1ef}
-.run-feedback .notice{margin:0}
-.run-feedback a{display:inline-block;margin-top:6px;padding:5px 9px;color:#155db4;border:1px solid #bac9dc;border-radius:5px}
-.run-feedback a[hidden]{display:none}
-`;
-  function option(value, label) {
-    const node = element("option", label);
-    node.value = value;
-    return node;
-  }
-  function csvCell2(value) {
-    return `"${value.replaceAll('"', '""')}"`;
-  }
-  function safeLogText(value) {
-    return value.replace(/\b(cookie|set-cookie|authorization)["']?\s*[:=：][^\r\n]*/gi, "$1: [凭证已隐藏]").replace(/\bBearer\s+[^\s,;]+/gi, "Bearer [凭证已隐藏]").replace(/\b(access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|token|password|passwd|secret)["']?\s*[:=：]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi, "$1=[凭证已隐藏]").replace(/(密码|口令)\s*[:=：]\s*[^\s,;]+/g, "$1=[凭证已隐藏]");
-  }
-  function elapsedText(from, to) {
-    return Number.isFinite(from) && Number.isFinite(to) && to >= from ? `${((to - from) / 1e3).toFixed(3)} 秒` : "未知";
-  }
-  function logStepLabel(step) {
-    return Object.prototype.hasOwnProperty.call(STATUS_ZH, step) ? STATUS_ZH[step] : `其他步骤（${safeLogText(step)}）`;
-  }
-  function mountPanel(actions) {
-    if (document.getElementById("abc-panel-host")) throw new Error("AdMob Batch Creator 面板已存在");
-    const host = element("div");
-    host.id = "abc-panel-host";
-    const shadow = host.attachShadow({ mode: "open" });
-    shadow.append(element("style", STYLE + PREVIEW_STYLE));
-    const shell = element("aside", void 0, "shell");
-    shell.setAttribute("aria-label", "AdMob 批量创建广告位");
-    const head = element("header", void 0, "head");
-    const title = element("h2", "AdMob Batch Creator");
-    title.append(element("small", " · 批量广告单元"));
-    const collapse = element("button", "收起");
-    collapse.type = "button";
-    collapse.setAttribute("aria-expanded", "true");
-    head.append(title, collapse);
-    shell.append(head);
-    const body = element("div", void 0, "body");
-    body.id = "abc-panel-body";
-    collapse.setAttribute("aria-controls", body.id);
-    shell.append(body);
-    shadow.append(shell);
-    document.documentElement.append(host);
-    const state = { ready: false, checks: [], busy: false };
-    let localBusy = false;
-    let inputRows = [];
-    let pendingPreview;
-    let renderedBatch = "";
-    let restoredBatchId = "";
-    let lastBatchPhase = "";
-    let editorBatchId = "";
-    const clearedStoppedEditors = /* @__PURE__ */ new Set();
-    const updateObservedInputs = [];
-    const editableControls = [];
-    const buttons = {};
-    const feedback = element("div", void 0, "run-feedback");
-    feedback.hidden = true;
-    const notice = element("div", "", "notice");
-    notice.setAttribute("role", "status");
-    notice.setAttribute("aria-live", "polite");
-    feedback.append(notice);
-    body.append(feedback);
-    const section = (heading) => {
-      const n = element("section");
-      n.append(element("h3", heading));
-      body.append(n);
-      return n;
-    };
-    const accountSection = section("当前页面");
-    const identityList = element("dl", void 0, "identity");
-    const identityValues = {};
-    for (const [key, label] of [["publisherId", "发布商 ID"], ["appName", "当前应用"], ["appId", "AdMob App ID"]]) {
-      const value = element("dd", "未识别", key === "publisherId" || key === "appId" ? "code" : "");
-      identityValues[key] = value;
-      identityList.append(element("dt", label), value);
-    }
-    const identityStatus = element("p", "请进入目标应用，再识别当前账号。", "identity-state");
-    const capabilities = element("p", "", "muted spacer");
-    accountSection.append(identityList, identityStatus);
-    async function invoke(run) {
-      if (localBusy) return;
-      localBusy = true;
-      updateControls();
-      try {
-        await run();
-      } catch (error) {
-        state.notice = error instanceof Error ? error.message : String(error);
-        renderNotice();
-      } finally {
-        localBusy = false;
-        updateControls();
-      }
-    }
-    function button(key, label, callback, className = "") {
-      const b = element("button", label, className);
-      b.type = "button";
-      buttons[key] = b;
-      b.dataset.action = key;
-      b.addEventListener("click", () => {
-        if (!b.disabled) void invoke(callback);
-      });
-      return b;
-    }
-    const accountActions = element("div", void 0, "actions spacer");
-    const workerLink = element("a", "打开执行页");
-    workerLink.dataset.action = "open-worker";
-    workerLink.target = "_blank";
-    workerLink.rel = "noopener";
-    workerLink.hidden = true;
-    accountActions.append(button("identify", "重新识别", actions.identify), button("probe", "检测跨页能力", actions.probe), button("diagnostics", "导出脱敏诊断", actions.diagnostics));
-    feedback.append(workerLink);
-    accountSection.append(accountActions, capabilities);
-    accountSection.append(element("p", "按所选底价模式创建，每条取得新 ID 后自动核验保存配置。", "muted spacer"));
-    const settings = section("整批设置");
-    const config = element("div", void 0, "config");
-    const format = element("select");
-    format.setAttribute("aria-label", "广告格式");
-    for (const value of ["interstitial", "app-open", "banner", "native", "rewarded", "rewarded-interstitial"]) {
-      format.append(option(value, value === "interstitial" ? "插页式 / 插屏" : FORMAT_ZH[value]));
-    }
-    const mode = element("select");
-    mode.setAttribute("aria-label", "底价模式");
-    for (const value of ["manual", "auto", "disabled"]) mode.append(option(value, MODE_ZH[value]));
-    mode.value = "manual";
-    const partnerBidding = element("input");
-    partnerBidding.type = "checkbox";
-    partnerBidding.setAttribute("aria-label", "合作平台出价");
-    const biddingLabel = element("label", void 0, "bidding-option spacer");
-    biddingLabel.append(partnerBidding, element("span", "合作平台出价"));
-    partnerBidding.addEventListener("change", () => {
-      if (partnerBidding.checked) applyPrefix.checked = false;
-      invalidate();
-      renderRows();
-    });
-    const execution = element("select");
-    execution.setAttribute("aria-label", "执行方式");
-    execution.append(option("paged", "并发"), option("single", "串行（当前页逐条执行）"));
-    const controls = [["广告格式", format], ["底价模式", mode], ["执行方式", execution]];
-    for (const [labelText, control] of controls) {
-      const label = element("label", void 0, "field");
-      label.append(element("span", labelText), control);
-      config.append(label);
-    }
-    editableControls.push(format, mode, execution, partnerBidding);
-    settings.append(config, biddingLabel);
-    const modeNote = element("p", "", "muted spacer mode-note");
-    settings.append(modeNote);
-    const biddingNote = element("p", "", "muted spacer");
-    settings.append(biddingNote);
-    execution.addEventListener("change", () => invalidate());
-    format.addEventListener("change", () => {
-      if (format.value === "rewarded-interstitial") partnerBidding.checked = false;
-      invalidate();
-      renderRows();
-    });
-    mode.addEventListener("change", () => {
-      if (mode.value !== "manual") applyPrefix.checked = false;
-      invalidate();
-      renderRows();
-    });
-    const inputSection = element("section");
-    body.append(inputSection);
-    const add = element("button", "增加一行");
-    add.type = "button";
-    add.addEventListener("click", () => {
-      inputRows.push({ line: Math.max(0, ...inputRows.map((r) => r.line)) + 1, name: "", floor: "", errors: [] });
-      invalidate();
-      renderRows();
-      const row = rowNodes.at(-1);
-      (applyPrefix.checked ? row?.floor : row?.name)?.focus();
-    });
-    editableControls.push(add);
-    const prefixRow = element("div", void 0, "actions spacer");
-    const prefix = element("input");
-    prefix.type = "text";
-    prefix.placeholder = "例如 admob_int_";
-    prefix.setAttribute("aria-label", "名称前缀");
-    const applyPrefix = element("input");
-    applyPrefix.type = "checkbox";
-    applyPrefix.setAttribute("role", "switch");
-    applyPrefix.setAttribute("aria-label", "批量应用前缀");
-    const prefixLabel = element("label", void 0, "prefix-switch");
-    prefixLabel.append(applyPrefix, element("span", "批量应用前缀"));
-    applyPrefix.addEventListener("change", () => {
-      invalidate();
-      validateRows();
-    });
-    prefix.addEventListener("input", () => {
-      invalidate();
-      validateRows();
-    });
-    prefixRow.append(prefixLabel, prefix);
-    inputSection.append(prefixRow);
-    const inputSummary = element("p", "暂无广告位。", "summary");
-    inputSummary.setAttribute("aria-live", "polite");
-    inputSection.append(inputSummary);
-    const inputScroll = element("div", void 0, "table-scroll");
-    const inputTable = element("table", void 0, "input-table");
-    inputTable.setAttribute("aria-label", "广告位名称与底价清单");
-    const inputHead = element("thead");
-    const inputHeadRow = element("tr");
-    for (const name of ["原行", "广告位名称", "底价（USD / 千次）", "操作"]) inputHeadRow.append(element("th", name));
-    inputHead.append(inputHeadRow);
-    const inputTbody = element("tbody");
-    inputTable.append(inputHead, inputTbody);
-    inputScroll.append(inputTable);
-    inputSection.append(inputScroll);
-    inputSection.append(add);
-    const runSection = section("执行任务");
-    const checklist = element("ul", void 0, "checks");
-    runSection.append(checklist);
-    const runActions = element("div", void 0, "actions");
-    runActions.append(button("start", "开始创建", async () => openPreview(), "primary"), button("pause", "暂停", actions.pause), button("resume", "继续", actions.resume), button("stop", "停止", actions.stop, "danger"));
-    const preview = element("dialog", void 0, "creation-preview");
-    preview.setAttribute("role", "dialog");
-    preview.setAttribute("aria-modal", "true");
-    const previewTitle = element("h2", "创建预览");
-    previewTitle.id = "abc-preview-title";
-    preview.setAttribute("aria-labelledby", previewTitle.id);
-    const previewApp = element("dl", void 0, "identity");
-    const previewTable = element("table");
-    previewTable.setAttribute("aria-label", "即将创建的广告单元");
-    const previewHead = element("thead");
-    const previewHeadRow = element("tr");
-    for (const label of ["广告位名称", "格式", "广告类型", "频次上限", "底价", "合作平台出价"]) previewHeadRow.append(element("th", label));
-    previewHead.append(previewHeadRow);
-    const previewRows = element("tbody");
-    previewTable.append(previewHead, previewRows);
-    const previewScroll = element("div", void 0, "table-scroll");
-    previewScroll.tabIndex = 0;
-    previewScroll.append(previewTable);
-    const previewActions = element("div", void 0, "actions preview-actions");
-    const cancelPreview = element("button", "取消");
-    cancelPreview.type = "button";
-    cancelPreview.dataset.action = "cancel-preview";
-    cancelPreview.autofocus = true;
-    cancelPreview.addEventListener("click", closePreview);
-    preview.addEventListener("cancel", (event) => {
-      event.preventDefault();
-      closePreview();
-    });
-    previewActions.append(cancelPreview, button("confirm-create", "确认创建", confirmPreview, "primary"));
-    preview.append(previewTitle, previewApp, previewScroll, previewActions);
-    shadow.append(preview);
-    const recoveryActions = element("div", void 0, "actions spacer");
-    recoveryActions.append(button("retry", "重试明确失败项", actions.retry), button("verify", "核验结果不确定项", async () => {
-      const archive = displayedArchive();
-      if (archive && actions.verifyHistory) await actions.verifyHistory(archive.id);
-      else await actions.verify();
-    }), button("degrade", "降级为单页", actions.degrade));
-    if (actions.switchToPaged) recoveryActions.append(button("switch-to-paged", "改为并发", actions.switchToPaged));
-    buttons.degrade.title = "停止增加执行标签页，保留旧执行页并继续收集其结果；后续任务在当前页执行";
-    runSection.append(runActions, recoveryActions);
-    const resumeHint = element("p", "", "muted spacer");
-    resumeHint.setAttribute("aria-live", "polite");
-    runSection.append(resumeHint);
-    const resultSection = section("结果");
-    const historyRow = element("div", void 0, "actions");
-    const historySelect = element("select");
-    historySelect.setAttribute("aria-label", "任务批次");
-    historySelect.append(option("", "当前任务"));
-    historySelect.addEventListener("change", () => {
-      closePreview();
-      if (actions.viewHistory) void invoke(() => actions.viewHistory(historySelect.value));
-    });
-    historyRow.append(element("span", "历史结果"), historySelect);
-    if (actions.history) historyRow.append(button("history", "刷新历史", actions.history));
-    resultSection.append(historyRow);
-    const batchMeta = element("p", "暂无批次", "muted batch-meta");
-    const resultSummary = element("p", "", "summary");
-    const batchTiming = element("p", "", "summary batch-timing");
-    const resultScroll = element("div", void 0, "table-scroll");
-    const resultTable = element("table", void 0, "result-table");
-    resultTable.setAttribute("aria-label", "广告单元创建结果");
-    const resultHead = element("thead");
-    const resultHeadRow = element("tr");
-    for (const name of ["原行", "广告位名称", "请求底价 / 模式", "实际底价 / 模式", "状态", "广告位 ID", "原因"]) resultHeadRow.append(element("th", name));
-    resultHead.append(resultHeadRow);
-    const resultTbody = element("tbody");
-    resultTable.append(resultHead, resultTbody);
-    resultScroll.append(resultTable);
-    const exports = element("div", void 0, "actions spacer");
-    exports.append(button("export-all", "导出全部", () => actions.export("all", historySelect.value || void 0)), button("export-success", "导出成功", () => actions.export("success", historySelect.value || void 0)), button("export-exceptions", "导出异常", () => actions.export("exceptions", historySelect.value || void 0)), button("copy", "复制“名称 + ID”", () => actions.copy(historySelect.value || void 0)));
-    resultSection.append(batchMeta, batchTiming, resultSummary, resultScroll, exports);
-    const logsDetails = element("details");
-    logsDetails.append(element("summary", "查看执行日志"));
-    const logs = element("div", "", "log spacer");
-    logsDetails.append(logs);
-    resultSection.append(logsDetails);
-    body.append(element("div", "记录仅保存在当前浏览器配置。停止不会删除已创建的广告单元。", "footer"));
-    const rowNodes = [];
-    function restoreDraftInput(batch) {
-      if (!batch || batch.phase === "done" || inputRows.length || restoredBatchId === batch.id) return;
-      inputRows = batch.tasks.map((task) => ({ line: task.line, name: task.name, floor: task.floor, errors: [] }));
-      restoredBatchId = batch.id;
-      editorBatchId = batch.id;
-      renderRows();
-    }
-    function stoppedArchive(batch) {
-      return batch?.phase === "done" && !!batch.stopRequestedAt;
-    }
-    function displayedArchive() {
-      const batch = historySelect.value ? state.historyBatch : state.batch;
-      return stoppedArchive(batch) ? batch : void 0;
-    }
-    function retireStoppedEditor(batch) {
-      if (!stoppedArchive(batch) || clearedStoppedEditors.has(batch.id)) return;
-      clearedStoppedEditors.add(batch.id);
-      const rows = reviewedRows();
-      const matches = rows.length > 0 && rows.length === batch.tasks.length && rows.every((row, index) => row.name === batch.tasks[index].name && row.floor === batch.tasks[index].floor);
-      if (editorBatchId !== batch.id && !matches) return;
-      inputRows = [];
-      editorBatchId = "";
-      applyPrefix.checked = false;
-      state.ready = false;
-      state.checks = [];
-      closePreview();
-      renderRows();
-    }
-    function reviewedRows() {
-      const automaticNames = applyPrefix.checked && manualFloor();
-      const prefixText = prefix.value.trim();
-      const names = /* @__PURE__ */ new Map();
-      const rows = inputRows.map((row) => {
-        let name = row.name;
-        if (automaticNames) {
-          let suffix = "";
-          try {
-            suffix = normalizeDecimal(row.floor);
-          } catch {
-          }
-          name = prefixText && suffix ? prefixText + suffix : "";
-        }
-        const floor = partnerBidding.checked ? "" : row.floor;
-        const parsed = parseInput(`广告位名称,底价USD\r
-${csvCell2(name)},${csvCell2(floor)}`, { mode: requestedMode() })[0];
-        const errors = parsed?.errors ?? ["广告位名称不能为空"];
-        if (automaticNames && !prefixText) errors.push("请输入名称前缀");
-        if (automaticNames && name) names.set(name, (names.get(name) ?? 0) + 1);
-        return { line: row.line, name, floor: parsed?.floor ?? floor, errors };
-      });
-      for (const row of rows) if ((names.get(row.name) ?? 0) > 1) row.errors.push("按底价生成的广告位名称重复");
-      return rows;
-    }
-    function validateRows() {
-      const rows = reviewedRows();
-      const errors = rows.filter((row) => row.errors.length).length;
-      inputSummary.textContent = rows.length ? `${rows.length} 个广告位${errors ? `，${errors} 行待修正` : ""}` : "暂无广告位。";
-      rowNodes.forEach((nodes, index) => {
-        const row = rows[index];
-        inputRows[index].errors = row.errors;
-        nodes.name.readOnly = applyPrefix.checked;
-        if (nodes.name.value !== row.name) nodes.name.value = row.name;
-        nodes.error.textContent = row.errors.join("；");
-        nodes.errorRow.hidden = !row.errors.length;
-        nodes.name.setAttribute("aria-invalid", String(row.errors.some((error) => /名称|重复|列数|解析/.test(error))));
-        nodes.floor.setAttribute("aria-invalid", String(row.errors.some((error) => /底价|金额|数字|十进制|列数|解析/.test(error))));
-      });
-      updateControls();
-    }
-    function renderRows() {
-      inputTbody.replaceChildren();
-      rowNodes.length = 0;
-      inputHeadRow.cells[2].hidden = !manualFloor();
-      for (const [index, row] of inputRows.entries()) {
-        const tr = element("tr");
-        const number = element("td", String(row.line));
-        const nameCell = element("td");
-        const nameInput = element("input");
-        nameInput.type = "text";
-        nameInput.value = row.name;
-        nameInput.setAttribute("aria-label", `第 ${row.line} 行广告位名称`);
-        const floorCell = element("td");
-        const floorInput = element("input");
-        floorInput.type = "text";
-        floorInput.inputMode = "decimal";
-        floorInput.value = row.floor;
-        floorInput.setAttribute("aria-label", `第 ${row.line} 行底价 USD`);
-        floorCell.hidden = !manualFloor();
-        nameCell.append(nameInput);
-        floorCell.append(floorInput);
-        const operation = element("td");
-        const remove = element("button", "删除");
-        remove.type = "button";
-        remove.setAttribute("aria-label", `删除第 ${row.line} 行`);
-        remove.addEventListener("click", () => {
-          inputRows.splice(index, 1);
-          invalidate();
-          renderRows();
-        });
-        operation.append(remove);
-        tr.append(number, nameCell, floorCell, operation);
-        const errorRow = element("tr", void 0, "error-row");
-        const error = element("td");
-        error.colSpan = 4;
-        errorRow.append(error);
-        inputTbody.append(tr, errorRow);
-        rowNodes.push({ name: nameInput, floor: floorInput, error, errorRow, remove });
-        nameInput.addEventListener("input", () => {
-          if (!applyPrefix.checked) row.name = nameInput.value;
-          invalidate();
-          validateRows();
-        });
-        floorInput.addEventListener("input", () => {
-          row.floor = floorInput.value;
-          invalidate();
-          validateRows();
-        });
-      }
-      validateRows();
-    }
-    function requestedMode() {
-      return partnerBidding.checked ? "disabled" : mode.value;
-    }
-    function manualFloor() {
-      return requestedMode() === "manual";
-    }
-    function getConfig() {
-      const rows = reviewedRows();
-      const text = rows.map((row) => `${csvCell2(row.name)},${csvCell2(row.floor)}`).join("\r\n");
-      return { format: format.value, mode: requestedMode(), partnerBidding: partnerBidding.checked, concurrency: 1, execution: execution.value, text, rows };
-    }
-    function displayedIdentity() {
-      const identity = state.identity;
-      if (state.identityError || !identity || !/^pub-\d{16}$/.test(identity.publisherId) || !/^ca-app-pub-\d{16}~\d{10}$/.test(identity.appId) || !identity.appId.startsWith(`ca-app-${identity.publisherId}~`)) return void 0;
-      return { publisherId: identity.publisherId, appId: identity.appId };
-    }
-    function openPreview() {
-      const identity = displayedIdentity();
-      const config2 = getConfig();
-      if (!identity || !config2.rows.length || config2.rows.some((row) => row.errors.length) || isFrozen() || historySelect.value) return;
-      pendingPreview = { ...config2, confirmedIdentity: identity };
-      previewApp.replaceChildren();
-      for (const [label, value] of [
-        ["应用", state.identity.appName],
-        ["AdMob App ID", identity.appId],
-        ["发布商 ID", identity.publisherId]
-      ]) previewApp.append(element("dt", label), element("dd", value));
-      const floorMode = config2.mode ?? "manual";
-      previewRows.replaceChildren(...config2.rows.map((row) => {
-        const tr = element("tr");
-        const floor = config2.partnerBidding ? "不适用" : floorMode === "manual" ? `${row.floor} USD / 千次` : MODE_ZH[floorMode];
-        const reward = config2.format === "rewarded" || config2.format === "rewarded-interstitial";
-        const formatLabel = FORMAT_ZH[config2.format] + (reward ? `（${REWARD_DEFAULT.amount} ${REWARD_DEFAULT.item}）` : "");
-        const media = config2.partnerBidding ? "不适用" : MEDIA_DEFAULTS[config2.format].join(" + ");
-        const frequency = config2.partnerBidding || config2.format === "banner" || config2.format === "native" ? "不适用" : "已停用";
-        for (const value of [row.name, formatLabel, media, frequency, floor, config2.partnerBidding ? "已勾选" : "未勾选"]) tr.append(element("td", value));
-        return tr;
-      }));
-      if (typeof preview.showModal === "function") preview.showModal();
-      else preview.setAttribute("open", "");
-      updateControls();
-      cancelPreview.focus();
-    }
-    function closePreview() {
-      pendingPreview = void 0;
-      if (!preview.open) return;
-      if (typeof preview.close === "function") preview.close();
-      else preview.removeAttribute("open");
-      updateControls();
-      if (!buttons.start.disabled) buttons.start.focus();
-    }
-    async function confirmPreview() {
-      const confirmed = pendingPreview;
-      if (!confirmed || !preview.open || isFrozen() || historySelect.value || state.busy) return;
-      const current = { ...getConfig(), confirmedIdentity: displayedIdentity() };
-      closePreview();
-      if (JSON.stringify(current) !== JSON.stringify(confirmed)) throw new Error("应用或广告位设置发生变化，请重新预览");
-      await actions.start(confirmed);
-    }
-    function invalidate() {
-      state.ready = false;
-      state.checks = [];
-      closePreview();
-      renderChecks();
-      updateControls();
-    }
-    function isFrozen() {
-      return !!state.batch && ["running", "paused", "stopping"].includes(state.batch.phase);
-    }
-    function isBusy() {
-      return localBusy || !!state.busy;
-    }
-    function updateControls() {
-      const busy = isBusy(), viewingHistory = !!historySelect.value, frozen = isFrozen() || viewingHistory, batch = state.batch;
-      const locked = busy || frozen || !!pendingPreview;
-      editableControls.forEach((control) => {
-        control.disabled = locked;
-      });
-      mode.disabled = locked || partnerBidding.checked || applyPrefix.checked;
-      partnerBidding.disabled = locked || format.value === "rewarded-interstitial";
-      biddingNote.textContent = format.value === "rewarded-interstitial" ? "插页式激励广告不支持合作平台出价。" : partnerBidding.checked ? "合作平台出价不设置底价。" : "";
-      modeNote.textContent = execution.value === "single" ? "在当前页逐条创建和核验。" : "按任务数量批量打开创建页，再逐页创建、核验和关闭。";
-      applyPrefix.disabled = locked || !manualFloor();
-      prefix.disabled = locked || !manualFloor();
-      rowNodes.forEach((nodes) => {
-        nodes.name.disabled = locked;
-        nodes.floor.disabled = locked;
-        nodes.remove.disabled = locked;
-      });
-      const identity = displayedIdentity();
-      Object.values(buttons).forEach((b) => {
-        b.disabled = busy || !!pendingPreview;
-      });
-      buttons["confirm-create"].disabled = busy || frozen || !pendingPreview || !identity;
-      historySelect.disabled = busy || !!pendingPreview;
-      const valid = inputRows.length > 0 && inputRows.every((row) => !row.errors.length);
-      buttons.start.disabled = locked || !valid || !identity;
-      buttons.pause.disabled = busy || batch?.phase !== "running";
-      const unresolved = batch?.tasks.filter((t) => needsVerification(t) && !["success", "exists"].includes(t.status)).length ?? 0;
-      const resumable = !viewingHistory && batch?.phase === "paused" && !!batch.confirmedAt && !batch.stopRequestedAt;
-      const resumeBlocked = resumable && unresolved > 0;
-      buttons.resume.disabled = busy || batch?.phase !== "paused" || !batch.confirmedAt || !!batch.stopRequestedAt || resumeBlocked;
-      buttons.resume.title = resumeBlocked ? `还有 ${unresolved} 条提交结果或配置待核验，请先核验` : "";
-      resumeHint.textContent = resumeBlocked ? `还有 ${unresolved} 条提交结果或配置待核验。请先点击“核验结果不确定项”，核验通过后再继续；只读预检和核验均不提交广告位。` : "";
-      resumeHint.hidden = !resumeBlocked;
-      buttons.stop.disabled = busy || !batch || !["draft", "running", "paused", "stopping"].includes(batch.phase);
-      buttons.retry.disabled = busy || !batch || !!batch.stopRequestedAt || batch.phase === "running" || batch.phase === "stopping" || !batch.tasks.some((t) => t.status === "failed" && !t.intentAt && !t.actual?.unitId && t.attempts < 3);
-      buttons.verify.disabled = busy || !batch || batch.phase === "running" || !batch.tasks.some((t) => ["uncertain", "created-unverified", "submitting", "verifying"].includes(t.status));
-      buttons.degrade.disabled = busy || !batch || batch.execution !== "tabs" || !["running", "paused"].includes(batch.phase);
-      if (buttons["switch-to-paged"]) buttons["switch-to-paged"].disabled = busy || viewingHistory || batch?.execution !== "tabs" || batch.phase !== "paused" || unresolved > 0;
-      for (const key of ["pause", "resume", "stop", "retry", "degrade"]) if (viewingHistory) buttons[key].disabled = true;
-      if (viewingHistory || stoppedArchive(batch)) {
-        const archive = displayedArchive();
-        buttons.verify.disabled = busy || !actions.verifyHistory || !archive || batch?.phase === "running" || batch?.phase === "stopping" || !archive.tasks.some((task) => needsVerification(task) && !["success", "exists"].includes(task.status));
-      }
-      for (const update of updateObservedInputs) update();
-      for (const key of ["export-all", "export-success", "export-exceptions", "copy"]) buttons[key].disabled = busy || !(viewingHistory ? state.historyBatch : batch);
-    }
-    function renderNotice() {
-      notice.textContent = state.notice ?? "";
-      let valid = false;
-      if (state.workerUrl) try {
-        const url = new URL(state.workerUrl);
-        valid = url.protocol === "https:" && ["admob.google.com", "apps.admob.com"].includes(url.hostname) && /^[\w-]{20,80}$/.test(url.searchParams.get("__admob_batch_worker") || "");
-      } catch {
-      }
-      workerLink.hidden = !valid;
-      feedback.hidden = !state.notice && !valid;
-      if (valid) workerLink.href = state.workerUrl;
-      else workerLink.removeAttribute("href");
-    }
-    function renderIdentity() {
-      for (const key of ["publisherId", "appName", "appId"]) identityValues[key].textContent = state.identity?.[key] || "未识别";
-      identityStatus.textContent = state.identityError || (state.identity ? "账号与应用已识别；提交前仍会逐页重新核对。" : "请进入目标应用，再识别当前账号。");
-      capabilities.textContent = state.capabilities || "";
-    }
-    function renderChecks() {
-      checklist.replaceChildren();
-      for (const check of state.checks ?? []) {
-        const li = element("li", void 0, check.ok ? "check-ok" : "check-bad");
-        li.append(element("span", check.ok ? "✓" : "✕"), element("span", check.label));
-        checklist.append(li);
-      }
-      if (!state.checks?.length) checklist.append(element("li", "确认预览后检查账号和执行页，再创建广告位。", "muted"));
-    }
-    function renderHistory() {
-      const selected = historySelect.value;
-      const rows = new Map((state.history ?? []).map((batch) => [batch.id, batch]));
-      if (state.batch) rows.set(state.batch.id, summarizeBatch(state.batch));
-      historySelect.replaceChildren(option("", "当前任务"));
-      for (const batch of [...rows.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt))) {
-        if (batch.id === state.batch?.id) continue;
-        historySelect.append(option(batch.id, `${batch.startedAt ? localTime(batch.startedAt) : "开始时间未知"} · ${FORMAT_ZH[batch.format]} · ${batch.succeeded}/${batch.total} 成功 · ${batch.id}`));
-      }
-      if ([...historySelect.options].some((item) => item.value === selected)) historySelect.value = selected;
-    }
-    function localTime(value) {
-      return value && Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString("zh-CN", { hour12: false }) : "未知";
-    }
-    function renderTiming() {
-      const batch = historySelect.value ? state.historyBatch : state.batch;
-      if (!batch) {
-        batchTiming.textContent = "";
-        return;
-      }
-      const summary = summarizeBatch(batch);
-      batchTiming.textContent = `开始：${localTime(summary.startedAt)} · 结束：${localTime(summary.completedAt)} · 总耗时：${batchElapsed(summary)}（含检查、等待与暂停）`;
-    }
-    function renderResults() {
-      const batch = historySelect.value ? state.historyBatch : state.batch;
-      const signature = batch ? JSON.stringify(batch) : "";
-      if (signature === renderedBatch) return;
-      renderedBatch = signature;
-      updateObservedInputs.length = 0;
-      resultTbody.replaceChildren();
-      if (!batch) {
-        batchMeta.textContent = "暂无批次";
-        resultSummary.textContent = "";
-        logs.textContent = "";
-        return;
-      }
-      const executionLabel = { paged: "并发", single: "串行", tabs: "旧版并行" }[batch.execution];
-      const phaseLabel = stoppedArchive(batch) ? "已停止" : { draft: "待开始", running: "执行中", paused: "已暂停", stopping: "停止中，正在收集结果", done: "已结束" }[batch.phase];
-      batchMeta.textContent = `批次 ${batch.id} · ${FORMAT_ZH[batch.format]} · ${phaseLabel} · ${executionLabel}`;
-      const counts = /* @__PURE__ */ new Map();
-      for (const task of batch.tasks) {
-        counts.set(STATUS_ZH[task.status], (counts.get(STATUS_ZH[task.status]) ?? 0) + 1);
-        const tr = element("tr");
-        const actual = task.actual;
-        const badge = element("span", STATUS_ZH[task.status], `badge ${["success", "exists"].includes(task.status) ? "good" : ["failed", "uncertain", "created-unverified", "conflict"].includes(task.status) ? "bad" : ""}`);
-        const status = element("td");
-        status.append(badge);
-        const requested = batch.partnerBidding ? "不适用（合作平台出价）" : batch.mode === "manual" ? task.floor : MODE_ZH[batch.mode];
-        const saved = actual?.mode === "partner-bidding" ? "不适用（合作平台出价）" : actual?.mode && actual.mode !== "manual" ? MODE_ZH[actual.mode] ?? "未读取" : actual?.floor ? `${actual.floor} ${actual.currency || "币种未确认"}` : "未读取";
-        tr.append(element("td", String(task.line)), element("td", task.name), element("td", requested), element("td", saved), status, element("td", actual?.unitId || "—"), element("td", task.reason || "—", "error-cell"));
-        const archived = stoppedArchive(batch);
-        const canRecord = archived ? !!actions.recordHistoryObservedId : !historySelect.value && !!actions.recordObservedId && batch.phase === "paused";
-        if (canRecord && task.intentAt && needsVerification(task) && !["success", "exists"].includes(task.status) && !actual?.unitId) {
-          const cell = tr.cells[5];
-          const id = element("input");
-          id.placeholder = "成功说明中的广告位 ID";
-          id.setAttribute("aria-label", `${task.name} 已观察到的广告位 ID`);
-          const record = element("button", "记录 ID 并核验");
-          record.type = "button";
-          record.dataset.action = "record-observed-id";
-          record.dataset.taskId = task.id;
-          if (archived) record.dataset.batchId = batch.id;
-          const update = () => {
-            const blocked = localBusy || !!state.busy || archived && ["running", "stopping"].includes(state.batch?.phase || "");
-            id.disabled = blocked;
-            record.disabled = blocked || !new RegExp(`^ca-app-${batch.identity.publisherId}/\\d{10}$`).test(id.value.trim());
-          };
-          updateObservedInputs.push(update);
-          id.addEventListener("input", update);
-          update();
-          record.addEventListener("click", () => {
-            if (record.disabled) return;
-            const unitId = id.value.trim();
-            void invoke(async () => {
-              if (archived) await actions.recordHistoryObservedId(batch.id, task.id, unitId);
-              else await actions.recordObservedId(task.id, unitId);
-            });
-          });
-          cell.append(id, record);
-        }
-        resultTbody.append(tr);
-      }
-      resultSummary.textContent = `共 ${batch.tasks.length} 行 · ${[...counts].map(([label, count]) => `${label} ${count}`).join(" · ")}`;
-      const createdAt = Date.parse(batch.createdAt);
-      const entries = batch.tasks.flatMap((task) => task.logs.map((log, index) => ({ ...log, name: task.name, line: task.line, interval: elapsedText(index ? Date.parse(task.logs[index - 1].at) : createdAt, Date.parse(log.at)), elapsed: elapsedText(createdAt, Date.parse(log.at)) })));
-      entries.sort((a, b) => a.at.localeCompare(b.at));
-      logs.textContent = entries.slice(-150).map((log) => `${safeLogText(log.at)} [${log.line} ${safeLogText(log.name)}] ${logStepLabel(log.step)} · 累计耗时 ${log.elapsed} / 本行上步间隔 ${log.interval}${log.message ? ` · ${safeLogText(log.message)}` : ""}`).join("\n");
-    }
-    collapse.addEventListener("click", () => {
-      const collapsed = shell.classList.toggle("collapsed");
-      collapse.textContent = collapsed ? "展开" : "收起";
-      collapse.setAttribute("aria-expanded", String(!collapsed));
-    });
-    renderRows();
-    renderChecks();
-    renderIdentity();
-    updateControls();
-    const panelView = host.ownerDocument.defaultView;
-    const timingTimer = panelView.setInterval(renderTiming, 1e3);
-    return {
-      getConfig,
-      update(patch) {
-        const previousIdentity = state.identity;
-        if (patch.identityError || "identity" in patch && (patch.identity?.publisherId !== previousIdentity?.publisherId || patch.identity?.appId !== previousIdentity?.appId || patch.identity?.appName !== previousIdentity?.appName)) closePreview();
-        if (patch.batch) {
-          const phase = `${patch.batch.id}:${patch.batch.phase}`;
-          if (phase !== lastBatchPhase) closePreview();
-          lastBatchPhase = phase;
-        }
-        Object.assign(state, patch);
-        if (patch.batch && (isFrozen() || patch.batch.phase === "draft")) {
-          const previouslyManual = manualFloor();
-          format.value = patch.batch.format;
-          mode.value = patch.batch.mode ?? "manual";
-          execution.value = patch.batch.execution === "single" ? "single" : "paged";
-          partnerBidding.checked = patch.batch.partnerBidding === true;
-          if (!manualFloor()) applyPrefix.checked = false;
-          if (previouslyManual !== manualFloor()) renderRows();
-        }
-        if (patch.batch) {
-          const batch = patch.batch;
-          retireStoppedEditor(batch);
-          restoreDraftInput(batch);
-          if (!stoppedArchive(batch) && ["draft", "running", "paused", "stopping"].includes(batch.phase)) {
-            const rows = reviewedRows();
-            if (rows.length === batch.tasks.length && rows.every((row, index) => row.name === batch.tasks[index].name && row.floor === batch.tasks[index].floor)) editorBatchId = batch.id;
-          }
-        }
-        renderHistory();
-        renderIdentity();
-        renderNotice();
-        renderChecks();
-        renderResults();
-        renderTiming();
-        updateControls();
-      },
-      destroy() {
-        panelView.clearInterval(timingTimer);
-        host.remove();
-      }
-    };
-  }
-
-  // src/gm.ts
+  // workspace:src/gm.ts
   var PREFIX = "abc:v1:";
   var uuid = () => crypto.randomUUID();
   var get = (key, fallback) => GM_getValue(PREFIX + key, fallback);
   function set(key, value) {
     GM_setValue(PREFIX + key, value);
     if (JSON.stringify(GM_getValue(PREFIX + key)) !== JSON.stringify(value)) throw new Error("GM 存储回读不一致，已阻止继续");
-  }
-  function listen(key, callback) {
-    const id = GM_addValueChangeListener(PREFIX + key, callback);
-    return () => GM_removeValueChangeListener(id);
   }
   async function tabState() {
     if (typeof GM_getTab !== "function") return {};
@@ -2359,10 +1820,6 @@ ${csvCell2(name)},${csvCell2(floor)}`, { mode: requestedMode() })[0];
       }
     });
   }
-  async function lockUnavailable(name) {
-    if (!navigator.locks) return false;
-    return navigator.locks.request(name, { ifAvailable: true }, (lock) => !lock);
-  }
   function download(name, text, mime = "text/plain;charset=utf-8") {
     const url = URL.createObjectURL(new Blob([text], { type: mime }));
     const a = document.createElement("a");
@@ -2374,50 +1831,8 @@ ${csvCell2(name)},${csvCell2(floor)}`, { mode: requestedMode() })[0];
   function sameIdentity(a, b) {
     return a.publisherId === b.publisherId && a.appId === b.appId;
   }
-  async function waitFor(read, timeout = 15e3, watchKey) {
-    const current = read();
-    if (current !== void 0) return current;
-    return new Promise((resolve, reject) => {
-      let remove = () => {
-      }, settled = false;
-      const finish = () => {
-        settled = true;
-        clearInterval(poll);
-        clearTimeout(timer);
-        remove();
-      };
-      const check = () => {
-        if (settled) return;
-        try {
-          const value = read();
-          if (value !== void 0) {
-            finish();
-            resolve(value);
-          }
-        } catch (e) {
-          finish();
-          reject(e);
-        }
-      };
-      const poll = setInterval(check, 400);
-      const timer = setTimeout(() => {
-        check();
-        if (settled) return;
-        finish();
-        reject(new Error("跨页通信等待超时；不会自动重派原任务"));
-      }, timeout);
-      if (watchKey) {
-        try {
-          remove = listen(watchKey, check);
-        } catch {
-        }
-        if (settled) remove();
-        else check();
-      }
-    });
-  }
 
-  // src/worker.ts
+  // workspace:src/serial-job.ts
   function ownsJournal(job, journal) {
     return journal.assignmentId === job.assignmentId && journal.taskId === job.task.id && journal.batchId === job.batch.id;
   }
@@ -2437,7 +1852,7 @@ ${csvCell2(name)},${csvCell2(floor)}`, { mode: requestedMode() })[0];
     if (priorId && !report.actual?.unitId) return;
     set(key, { ...previous, report });
   }
-  async function performJob(job, adapter, emit, permission) {
+  async function performSerialJob(job, adapter, emit, permission) {
     const { batch, task, assignmentId, workerId } = job;
     const journalKey = "journal:" + assignmentId;
     const old = get(journalKey, void 0);
@@ -2463,56 +1878,13 @@ ${csvCell2(name)},${csvCell2(floor)}`, { mode: requestedMode() })[0];
       const identity = await adapter.identify();
       if (!sameIdentity(identity, batch.identity)) throw Object.assign(new Error("发布商或应用与批次不一致"), { fatal: true });
     };
-    const foreground = async () => {
-      if (!job.requireForeground) return;
-      await permission();
-      if (document.visibilityState === "visible") return;
-      await new Promise((resolve, reject) => {
-        let settled = false;
-        const removers = [];
-        const finish = (error) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          document.removeEventListener("visibilitychange", check);
-          for (const remove of removers) remove();
-          if (error) reject(error);
-          else resolve();
-        };
-        const check = () => {
-          try {
-            permission();
-            if (document.visibilityState === "visible") finish();
-          } catch (error) {
-            finish(error);
-          }
-        };
-        const timer = setTimeout(() => {
-          check();
-          if (!settled) finish(new Error("执行页未到前台，未填写或提交广告位"));
-        }, 3e4);
-        document.addEventListener("visibilitychange", check);
-        for (const key of ["command:" + workerId, "batch:" + batch.identity.publisherId + ":" + batch.identity.appId + ":" + batch.id]) {
-          try {
-            const remove = listen(key, check);
-            if (settled) remove();
-            else removers.push(remove);
-          } catch {
-          }
-        }
-        check();
-      });
-      await permission();
-    };
     const checkpoint = async () => {
-      await permission();
-      await foreground();
+      permission();
       await checkIdentity();
     };
     let intent = !!task.intentAt || job.kind === "verify";
     let latestActual = task.actual;
     try {
-      await foreground();
       await checkIdentity();
       if (job.kind === "verify") {
         if (!task.actual?.unitId) {
@@ -2551,19 +1923,6 @@ ${csvCell2(name)},${csvCell2(floor)}`, { mode: requestedMode() })[0];
       await adapter.prepare(batch.identity, batch.format, task.name, task.floor, checkpoint, batch.mode ?? task.mode ?? "manual", batch.partnerBidding);
       await report({ type: "stage", stage: "filling", reason: "表单已读回，等待提交许可" });
       await checkpoint();
-      if (job.parallelPreparation) {
-        const batchKey = "batch:" + batch.identity.publisherId + ":" + batch.identity.appId + ":" + batch.id;
-        await waitFor(() => {
-          permission();
-          const current = get(batchKey, void 0);
-          if (!current || current.controllerId !== batch.controllerId || current.id !== batch.id) throw new Error("任务归属已变更，停止等待首条核验");
-          if (current.phase !== "running") throw new Error("批次已暂停或停止，停止等待首条核验");
-          const assigned = current.tasks.find((row) => row.id === task.id && row.assignmentId === assignmentId && row.workerId === workerId);
-          if (!assigned) throw new Error("任务分配已变化，停止等待首条核验");
-          return canSubmitPrepared(current, assigned) ? true : void 0;
-        }, 12e4, batchKey);
-        await checkpoint();
-      }
       await serializeSubmission(batch.identity.publisherId, async (recordClick) => {
         await checkpoint();
         intent = true;
@@ -2608,1586 +1967,1712 @@ ${csvCell2(name)},${csvCell2(floor)}`, { mode: requestedMode() })[0];
       await report({ type: "error", status, reason: e.message, actual, fatal: e.fatal });
     }
   }
-  async function runWorker(workerId, adapter) {
-    const release = await holdLock("admob-batch-worker:" + workerId);
-    const cmdKey = "command:" + workerId, outKey = "report:" + workerId;
-    const status = document.createElement("div");
-    status.id = "abc-worker-status";
-    status.style.cssText = "position:fixed;bottom:8px;right:8px;z-index:2147483647;padding:10px;background:#152238;color:white;font:14px sans-serif;max-width:380px";
-    status.textContent = "AdMob 批量执行页：等待主控。不要手动修改此页。";
-    document.body.append(status);
-    let running = false, seen = "", closed = false;
-    let activeJob;
-    let lastCommand = { seq: 0 };
-    let poll;
-    let notificationReceived = false;
-    let removeListener = () => {
-    };
-    let activationNonce = "";
-    const visibilityChanged = () => {
-      const command = get(cmdKey, { seq: 0 });
-      if (!closed && !running && activationNonce && command.activate?.nonce === activationNonce) publishActivation(activationNonce);
-    };
-    document.addEventListener?.("visibilitychange", visibilityChanged);
-    try {
-      removeListener = listen(cmdKey, () => {
-        notificationReceived = true;
-        void tick();
-      });
-    } catch {
-    }
-    if (closed) removeListener();
-    function readCommand() {
-      const command = get(cmdKey, { seq: 0 });
-      if (command.close && activeJob && !canCloseActive(command)) {
-        const { close: _close, ...updates } = command;
-        lastCommand = { ...lastCommand, ...updates, job: command.job || lastCommand.job };
-      } else {
-        lastCommand = command;
-        if (command.close) activeJob = void 0;
-      }
-      return lastCommand;
-    }
-    function canCloseActive(command) {
-      if (!activeJob) return true;
-      if (command.job && command.job.assignmentId !== activeJob.assignmentId) return false;
-      const journal = get("journal:" + activeJob.assignmentId, void 0);
-      const terminal = journal?.report;
-      if (!journal || !ownsJournal(activeJob, journal) || journal.state !== "done" || !terminal || !["result", "error"].includes(terminal.type) || terminal.assignmentId !== activeJob.assignmentId || terminal.taskId !== activeJob.task.id || terminal.workerId !== workerId || command.ack !== terminal.id) return false;
-      return knownId(activeJob, terminal.actual) || terminal.status === "failed" && activeJob.kind === "create" && !activeJob.task.intentAt && !activeJob.task.actual?.unitId;
-    }
-    function finishRunning() {
-      running = false;
-      if (!closed) void Promise.resolve().then(tick).catch((e) => {
-        status.textContent = "执行页通信中断：" + e.message + "。保持此页，返回主控恢复核验。";
-      });
-    }
-    function closeDiagnostic(command) {
-      if (closed || activeJob) return;
-      closed = true;
-      removeListener();
-      document.removeEventListener?.("visibilitychange", visibilityChanged);
-      if (poll !== void 0) clearInterval(poll);
-      if (!command.closeAfterReload) release();
-      status.textContent = "AdMob 执行页已安全释放。";
-      try {
-        set(outKey, { id: uuid(), at: Date.now(), workerId, type: "closed", closingSeq: command.seq });
-      } finally {
-        if (typeof window !== "undefined") window.close();
-      }
-    }
-    function publishControl(data) {
-      set(outKey, { ...data, id: uuid(), at: Date.now(), workerId });
-    }
-    function publishActivation(nonce) {
-      publishControl({ type: "active", activation: { nonce, visible: document.visibilityState === "visible" } });
-    }
-    async function emit(data) {
-      const r = { ...data, id: uuid(), at: Date.now(), workerId };
-      if (data.assignmentId && data.type === "stage") {
-        if (!activeJob || activeJob.assignmentId !== data.assignmentId || activeJob.task.id !== data.taskId) throw new Error("执行进度与当前任务不匹配，已阻止覆盖");
-        persistStage(activeJob, r);
-      }
-      if (data.assignmentId && ["result", "error"].includes(data.type)) {
-        const prior = get("journal:" + data.assignmentId, void 0);
-        const batchId = prior?.batchId || activeJob?.batch.id;
-        if (!batchId) throw new Error("终态记录缺少批次归属，已阻止覆盖");
-        set("journal:" + data.assignmentId, { assignmentId: data.assignmentId, taskId: data.taskId, batchId, state: "done", report: r });
-      }
-      set(outKey, r);
-      status.textContent = "AdMob 批量执行页：" + (data.reason || data.stage || data.type);
-      if (data.type === "stage") return;
-      await waitFor(() => readCommand().ack === r.id ? true : void 0, 6e4, cmdKey);
-    }
-    async function tick() {
-      if (closed) return;
-      const cmd = readCommand();
-      if (cmd.close) {
-        closeDiagnostic(cmd);
-        return;
-      }
-      if (running) return;
-      if (cmd.activate && activationNonce !== cmd.activate.nonce) {
-        activationNonce = cmd.activate.nonce;
-        if (document.visibilityState !== "visible") try {
-          window.focus();
-        } catch {
-        }
-        publishActivation(activationNonce);
-        return;
-      }
-      if (cmd.probe && seen !== cmd.probe.nonce) {
-        running = true;
-        seen = cmd.probe.nonce;
-        try {
-          let identity, error;
-          const expected = cmd.probe.createIdentity;
-          if (expected || cmd.probe.identify !== false) {
-            try {
-              identity = expected && adapter.identifyCreatePage ? await adapter.identifyCreatePage(expected) : await adapter.identify();
-            } catch (e) {
-              error = e.message;
-            }
-          }
-          const locked = await lockUnavailable(cmd.probe.lockName);
-          const latest = get(cmdKey, { seq: 0 });
-          if (latest.close) {
-            closeDiagnostic(latest);
-            return;
-          }
-          if (closed || latest.probe?.nonce !== cmd.probe.nonce) return;
-          set(outKey, { id: uuid(), at: Date.now(), workerId, type: "hello", probe: { nonce: cmd.probe.nonce, locked, identity, error, notifications: notificationReceived } });
-        } finally {
-          finishRunning();
-        }
-        return;
-      }
-      if (!cmd.job || seen === cmd.job.assignmentId) return;
-      const job = cmd.job;
-      activationNonce = "";
-      const batch = get("batch:" + job.batch.identity.publisherId + ":" + job.batch.identity.appId + ":" + job.batch.id, void 0);
-      if (!batch || !["running", "paused", "stopping"].includes(batch.phase)) return;
-      if (batch.controllerId !== job.batch.controllerId) {
-        const journal = get("journal:" + job.assignmentId, void 0);
-        if (!canRecoverUnsubmitted(job, batch, cmd, journal)) return;
-        seen = job.assignmentId;
-        running = true;
-        activeJob = job;
-        try {
-          await emit({ type: "error", assignmentId: job.assignmentId, taskId: job.task.id, status: "failed", reason: "旧主控已恢复，执行页的匹配填表记录无提交意图、结果或许可；确认未提交，等待手动重试" });
-        } catch (e) {
-          status.textContent = "执行页通信中断：" + e.message + "。保持此页，返回主控恢复核验。";
-        } finally {
-          finishRunning();
-        }
-        return;
-      }
-      seen = job.assignmentId;
-      running = true;
-      activeJob = job;
-      try {
-        await performJob(job, adapter, emit, (beforeClick) => {
-          const latest = readCommand();
-          const control = get("batch:" + job.batch.identity.publisherId + ":" + job.batch.identity.appId + ":" + job.batch.id, void 0);
-          if (latest.job?.assignmentId !== job.assignmentId || !control || control.controllerId !== job.batch.controllerId) throw Object.assign(new Error("任务归属已变更，停止当前执行"), { fatal: true });
-          if (latest.blocked) throw new Error(latest.blocked);
-          if (control.phase !== "running") throw new Error(control.phase === "stopping" ? "批次已停止，未发起提交" : "批次已暂停，在提交前安全停止");
-          if (beforeClick && job.requireForeground && document.visibilityState !== "visible") throw new Error("执行页已离开前台，未点击创建");
-          const report = get(outKey, void 0);
-          if ((beforeClick || report?.type === "intent") && (!latest.grant || latest.grant.assignmentId !== job.assignmentId || latest.grant.expires <= Date.now())) throw new Error("提交许可缺失或过期，未点击创建");
-        });
-      } catch (e) {
-        status.textContent = "执行页通信中断：" + e.message + "。保持此页，返回主控恢复核验。";
-      } finally {
-        finishRunning();
-      }
-    }
-    if (!closed) poll = setInterval(() => void tick(), 1300);
-    await tick();
+
+  // workspace:src/protocol.ts
+  function reportBelongs(report, task, workerId) {
+    return !!report.assignmentId && task.workerId === workerId && report.workerId === workerId && report.assignmentId === task.assignmentId && report.taskId === task.id;
+  }
+  function mayRetry(task) {
+    return task.status === "failed" && !task.intentAt && !task.actual?.unitId && task.attempts < 3;
+  }
+  function needsVerification(task) {
+    return !!task.intentAt || ["uncertain", "created-unverified", "submitting", "verifying"].includes(task.status);
   }
 
-  // src/controller.ts
-  var WorkerCapabilityUnavailable = class extends Error {
+  // workspace:src/presets.ts
+  var KEY = "preset:";
+  var idValid = (id) => /^[\w-]{20,80}$/.test(id);
+  var object = (value) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("预设配置无效");
+    return value;
   };
-  var Controller = class {
-    adapter;
+  var csvCell2 = (value) => '"' + value.replaceAll('"', '""') + '"';
+  function normalizePresetConfig(value) {
+    const data = object(value);
+    if (typeof data.format !== "string" || !Object.hasOwn(FORMAT_ZH, data.format) || !["manual", "auto", "disabled"].includes(String(data.mode)) || !["paged", "single"].includes(String(data.execution)) || typeof data.partnerBidding !== "boolean" || typeof data.prefixEnabled !== "boolean" || typeof data.prefix !== "string" || !Array.isArray(data.rows) || data.rows.length > 1e3) throw new Error("预设配置无效");
+    if (data.partnerBidding && data.format === "rewarded-interstitial") throw new Error("插页式激励广告不支持合作平台出价");
+    if (data.prefixEnabled && (data.partnerBidding || data.mode !== "manual")) throw new Error("只有人工底价模式可以使用名称前缀");
+    const rows = data.rows.map((value2) => {
+      const row = object(value2);
+      if (typeof row.name !== "string" || typeof row.floor !== "string") throw new Error("预设清单无效");
+      return { name: row.name, floor: row.floor };
+    });
+    const config = {
+      format: data.format,
+      mode: data.mode,
+      execution: data.execution,
+      partnerBidding: data.partnerBidding,
+      prefix: data.prefix,
+      prefixEnabled: data.prefixEnabled,
+      rows
+    };
+    if (rows.length) {
+      const names = [];
+      const text = rows.map((row, index) => {
+        let name = row.name;
+        if (config.prefixEnabled) {
+          if (!config.prefix.trim()) throw new Error("请输入名称前缀");
+          try {
+            name = config.prefix.trim() + normalizeDecimal(row.floor);
+          } catch {
+            throw new Error(`第 ${index + 1} 行底价无效，请修正后保存预设`);
+          }
+        }
+        names.push(name);
+        return csvCell2(name) + "," + csvCell2(config.partnerBidding ? "" : row.floor);
+      }).join("\n");
+      const errors = parseInput("广告位名称,底价USD\n" + text, { mode: config.partnerBidding ? "disabled" : config.mode });
+      const invalid = errors.find((row) => row.errors.length);
+      if (invalid) throw new Error(`第 ${invalid.line - 1} 行：${invalid.errors.join("；")}，请修正后保存预设`);
+      if (config.prefixEnabled && new Set(names).size !== names.length) throw new Error("按底价生成的广告位名称重复，请修正后保存预设");
+    }
+    return config;
+  }
+  function readPreset(id) {
+    if (!idValid(id)) return void 0;
+    try {
+      const saved = object(get(KEY + id, void 0));
+      if (saved.schema !== 1 || saved.id !== id || typeof saved.name !== "string" || !saved.name.trim() || saved.name.length > 60 || typeof saved.createdAt !== "string" || typeof saved.updatedAt !== "string") return void 0;
+      return { schema: 1, id, name: saved.name, createdAt: saved.createdAt, updatedAt: saved.updatedAt, config: normalizePresetConfig(saved.config) };
+    } catch {
+      return void 0;
+    }
+  }
+  function listPresets() {
+    return GM_listValues().filter((key) => key.startsWith(PREFIX + KEY)).map((key) => readPreset(key.slice((PREFIX + KEY).length))).filter((value) => !!value).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.name.localeCompare(b.name));
+  }
+  function savePreset(name, config, id) {
+    name = name.trim();
+    if (!name || name.length > 60) throw new Error("预设名称应为 1～60 个字符");
+    const previous = id ? readPreset(id) : void 0;
+    if (id && !previous) throw new Error("所选预设已不存在，请重新选择");
+    if (listPresets().some((preset2) => preset2.name === name && preset2.id !== id)) throw new Error("已有同名预设，请改名或使用“覆盖所选”");
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const preset = {
+      schema: 1,
+      id: previous?.id ?? uuid(),
+      name,
+      createdAt: previous?.createdAt ?? now,
+      updatedAt: now,
+      config: normalizePresetConfig(config)
+    };
+    set(KEY + preset.id, preset);
+    return structuredClone(preset);
+  }
+  function deletePreset(id) {
+    if (!readPreset(id)) throw new Error("所选预设已不存在，请重新选择");
+    const bindings = presetBindings(id);
+    if (bindings.length) throw new Error("此预设已绑定预设组，不能删除：" + bindings.join("、") + "。请先从组中移除或删除对应预设组。");
+    GM_deleteValue(PREFIX + KEY + id);
+    if (get(KEY + id, void 0) !== void 0) throw new Error("删除预设未完成，请稍后重试");
+  }
+  function presetBindings(id) {
+    return GM_listValues().filter((key) => key.startsWith(PREFIX + "preset-group:")).flatMap((key) => {
+      const group = get(key.slice(PREFIX.length), void 0);
+      return group && Array.isArray(group.presetIds) && group.presetIds.includes(id) ? [typeof group.name === "string" ? group.name : "未命名预设组"] : [];
+    });
+  }
+
+  // workspace:src/serial-model.ts
+  var batchKey = (batch) => "batch:" + batch.identity.publisherId + ":" + batch.identity.appId + ":" + batch.id;
+  var taskSettings = (batch, task) => ({
+    name: task.name,
+    floor: task.floor,
+    format: task.format ?? batch.format,
+    mode: task.mode ?? batch.mode ?? "manual",
+    partnerBidding: task.partnerBidding ?? batch.partnerBidding ?? false
+  });
+  function normalizeGroups(values) {
+    if (!Array.isArray(values) || !values.length || values.length > 100) throw new Error("请添加至少一组创建任务");
+    const groups = values.map((value) => {
+      const normalized = normalizePresetConfig({ ...value, execution: "single" });
+      const { execution: _execution, ...group } = normalized;
+      const title = value.title;
+      const presetId = value.presetId;
+      if (presetId !== void 0 && (typeof presetId !== "string" || !/^[\w-]{20,80}$/.test(presetId))) throw new Error("来源预设 ID 无效");
+      return { ...group, ...typeof title === "string" && title.trim() ? { title: title.trim().slice(0, 60) } : {}, ...presetId ? { presetId } : {} };
+    });
+    if (groups.reduce((sum, group) => sum + group.rows.length, 0) > 1e3) throw new Error("每个应用最多创建 1000 条任务");
+    return groups;
+  }
+  function flattenGroups(values) {
+    return normalizeGroups(values).flatMap((group) => group.rows.map((row) => ({
+      name: group.prefixEnabled ? group.prefix.trim() + normalizeDecimal(row.floor) : row.name,
+      floor: !group.partnerBidding && group.mode === "manual" ? normalizeDecimal(row.floor) : "",
+      format: group.format,
+      mode: group.partnerBidding ? "disabled" : group.mode,
+      partnerBidding: group.partnerBidding
+    })));
+  }
+  function validateTargets(values) {
+    if (!Array.isArray(values) || !values.length || values.length > 1e3) throw new Error("请选择至少一个应用");
+    const apps = values.map((value) => {
+      const app = value;
+      if (!app || typeof app.publisherId !== "string" || !/^pub-\d{16}$/.test(app.publisherId) || typeof app.appId !== "string" || !new RegExp("^ca-app-" + app.publisherId + "~\\d{10}$").test(app.appId) || typeof app.appName !== "string" || !app.appName.trim() || app.appName !== app.appName.trim()) throw new Error("应用身份无效，请重新识别应用列表");
+      return {
+        publisherId: app.publisherId,
+        appId: app.appId,
+        appName: app.appName,
+        currency: "USD",
+        evidence: [...app.evidence ?? []],
+        ...typeof app.storeId === "string" ? { storeId: app.storeId } : {},
+        ...typeof app.platform === "string" ? { platform: app.platform } : {}
+      };
+    });
+    if (new Set(apps.map((app) => app.publisherId)).size !== 1) throw new Error("同一任务只能包含同一发布商的应用");
+    if (new Set(apps.map((app) => app.appId)).size !== apps.length) throw new Error("应用列表有重复 App ID");
+    return apps;
+  }
+  function createSerialPlan(config, controllerId, sourceUrl) {
+    const apps = validateTargets(config.apps), groups = normalizeGroups(config.groups), requests = flattenGroups(groups);
+    if (!requests.length) throw new Error("请添加至少一条广告单元任务");
+    if (requests.length * apps.length > 2e4) throw new Error("单个计划最多包含 20000 条创建任务");
+    const now = (/* @__PURE__ */ new Date()).toISOString(), id = crypto.randomUUID();
+    const batches = apps.map((identity) => {
+      const [first] = requests;
+      const batch = createBatch([{ name: first.name, floor: first.floor, line: 1, errors: [] }], identity, first.format, 1, "single", sourceUrl, controllerId, first.mode, first.partnerBidding);
+      const origins = groups.flatMap((group) => group.rows.map(() => ({ presetId: group.presetId, presetName: group.title })));
+      batch.tasks = requests.map((request, index) => {
+        const checked = createBatch([{ name: request.name, floor: request.floor, line: index + 1, errors: [] }], identity, request.format, 1, "single", sourceUrl, controllerId, request.mode, request.partnerBidding);
+        return {
+          ...checked.tasks[0],
+          format: request.format,
+          mode: request.mode,
+          partnerBidding: request.partnerBidding,
+          ...origins[index].presetId ? { presetId: origins[index].presetId } : {},
+          ...origins[index].presetName ? { presetName: origins[index].presetName } : {}
+        };
+      });
+      batch.mixed = new Set(requests.map((request) => JSON.stringify([request.format, request.mode, request.partnerBidding]))).size > 1;
+      batch.planId = id;
+      batch.phase = "paused";
+      batch.createdAt = now;
+      batch.startedAt = now;
+      batch.confirmedAt = now;
+      return batch;
+    });
+    return { plan: {
+      schema: 2,
+      id,
+      publisherId: apps[0].publisherId,
+      apps,
+      groups,
+      batches: batches.map((batch) => ({ appId: batch.identity.appId, id: batch.id })),
+      phase: "paused",
+      createdAt: now,
+      startedAt: now,
+      controllerId,
+      cursor: 0,
+      reason: "",
+      ...config.presetGroupId ? { presetGroupId: config.presetGroupId } : {}
+    }, batches };
+  }
+
+  // workspace:src/templates.ts
+  var convert = (preset) => ({
+    schema: 2,
+    id: preset.id,
+    name: preset.name,
+    groups: normalizeGroups([{ ...preset.config, title: preset.name, presetId: preset.id }]),
+    createdAt: preset.createdAt,
+    updatedAt: preset.updatedAt
+  });
+  var listTemplates = () => listPresets().map(convert);
+  function saveTemplate(name, values, id) {
+    const groups = normalizeGroups(values);
+    if (groups.length !== 1) throw new Error("单个预设只能保存一种广告配置；请使用预设组组合已有预设");
+    return convert(savePreset(name, { ...groups[0], execution: "single" }, id));
+  }
+  var deleteTemplate = deletePreset;
+
+  // workspace:src/result-filter.ts
+  function matchesResult(batch, task, filter = {}) {
+    const query = filter.query?.trim().toLowerCase();
+    return (!filter.appId || batch.identity.appId === filter.appId) && (!filter.presetGroupId || (batch.presetGroupId ?? "__legacy__") === filter.presetGroupId) && (!filter.format || taskSettings(batch, task).format === filter.format) && (!query || [batch.identity.appName, batch.identity.appId, batch.presetGroupName ?? "", task.presetName ?? "", task.name, task.actual?.unitId ?? ""].join(" ").toLowerCase().includes(query));
+  }
+  var filterResults = (batches, filter = {}) => batches.map((batch) => ({ ...batch, tasks: batch.tasks.filter((task) => matchesResult(batch, task, filter)) }));
+
+  // workspace:src/workspace-panel.ts
+  var style = `
+:host{all:initial;font:13px/1.5 system-ui,"Microsoft YaHei",sans-serif;color:#1b2b40;color-scheme:light}*{box-sizing:border-box}button,input,select{font:inherit}button,input,select{border:1px solid #becbdb;border-radius:5px;background:white;padding:6px 8px;color:inherit;min-height:30px}button{cursor:pointer}button:hover:enabled{background:#eef4ff}button:disabled{opacity:.45;cursor:default}button.primary{background:#155db4;color:white}button.danger{color:#b42318}input[type=checkbox]{min-height:0;width:16px;height:16px;flex-shrink:0}input:disabled,select:disabled{background:#f1f4f8}h2,h3,p{margin:0}h2{font-size:15px}h3{font-size:13px}.shell{position:fixed;right:16px;top:64px;z-index:2147483647;width:min(800px,calc(100vw - 32px));max-height:calc(100vh - 80px);border:1px solid #bac9dc;border-radius:10px;background:white;box-shadow:0 8px 36px #12263f33;overflow:hidden}.head{display:flex;align-items:center;gap:10px;padding:10px 14px;background:#f1f6fc}.head h2{flex:1}.body{overflow:auto;max-height:calc(100vh - 130px)}.shell.collapsed{width:260px}.collapsed .body{display:none}section{padding:12px 14px;border-top:1px solid #e1e7ef}.actions{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-top:8px}.muted{font-size:12px;color:#526884}.notice{white-space:pre-wrap;background:#edf4ff;color:#244f84;padding:9px;border-radius:5px}.notice:empty{display:none}.feedback{position:sticky;top:0;z-index:2;background:white;padding:8px 14px}.app-list{max-height:190px;overflow:auto;margin-top:8px}.app{display:flex;gap:8px;align-items:flex-start;padding:6px;border-bottom:1px solid #e8edf4}.app small{display:block;color:#526884;font-size:11px;overflow-wrap:anywhere}.search{width:100%;margin-top:8px}.config{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}.field{display:flex;flex-direction:column;gap:4px}.check{display:flex;align-items:center;gap:6px;margin-top:8px}.group{border:1px solid #cbd6e5;border-radius:7px;padding:10px;margin-top:10px}.group summary{cursor:pointer;font-weight:600}.group fieldset{border:0;padding:0;margin:0}.group fieldset:disabled{opacity:.7}.scroll{overflow:auto;max-height:280px;margin-top:8px}table{border-collapse:collapse;width:100%;font-size:12px}td,th{border:1px solid #d9e1eb;padding:5px;overflow-wrap:anywhere}th{background:#f1f5fa;position:sticky;top:0}td input{width:100%;min-width:100px}.input-table td:first-child{width:35px}.input-table td:last-child{width:52px}.error{color:#a52b1d;white-space:pre-wrap}.result-table{min-width:900px}.result-table td:nth-child(7){font-family:Consolas,monospace;min-width:210px}.result-table input{min-width:210px}.result-table .good{color:#17633d}.result-table .bad{color:#a52b1d}.meta{margin:7px 0;color:#526884;font-size:12px}.footer{padding:8px 14px;color:#526884;font-size:11px}dialog{width:min(850px,calc(100vw - 32px));max-height:calc(100vh - 48px);padding:18px;border:1px solid #bac9dc;border-radius:9px;color:inherit}dialog::backdrop{background:#12263f80}dialog .scroll{max-height:42vh}.log{white-space:pre-wrap;font-size:11px;max-height:180px;overflow:auto;background:#f5f7fa;padding:8px}select{max-width:100%}.preset-select{flex:1;min-width:180px}@media(max-width:600px){.shell{right:8px;top:40px;width:calc(100vw - 16px);max-height:calc(100vh - 50px)}.body{max-height:calc(100vh - 100px)}.config{grid-template-columns:1fr}}
+`;
+  var node = (tag, text, cls) => {
+    const element = document.createElement(tag);
+    if (text !== void 0) element.textContent = text;
+    if (cls) element.className = cls;
+    return element;
+  };
+  var option = (value, text) => {
+    const element = node("option", text);
+    element.value = value;
+    return element;
+  };
+  var defaultGroup = () => ({ format: "interstitial", mode: "manual", partnerBidding: false, prefix: "", prefixEnabled: false, rows: [] });
+  function mountWorkspace(actions) {
+    if (document.getElementById("abc-panel-host")) throw new Error("面板已存在");
+    const host = node("div");
+    host.id = "abc-panel-host";
+    const root = host.attachShadow({ mode: "open" });
+    root.append(node("style", style));
+    const shell = node("aside", void 0, "shell");
+    shell.setAttribute("aria-label", "AdMob 批量创建广告位");
+    const head = node("header", void 0, "head");
+    head.append(node("h2", "AdMob Batch Creator"));
+    const collapse = node("button", "收起");
+    collapse.setAttribute("aria-expanded", "true");
+    collapse.onclick = () => {
+      const hidden = shell.classList.toggle("collapsed");
+      collapse.textContent = hidden ? "展开" : "收起";
+      collapse.setAttribute("aria-expanded", String(!hidden));
+    };
+    head.append(collapse);
+    shell.append(head);
+    const body = node("div", void 0, "body");
+    shell.append(body);
+    root.append(shell);
+    document.documentElement.append(host);
+    let state = {}, localBusy = false, groups = [defaultGroup()], selected = [], publisher = "";
+    let confirmed, appFilter = "", configWasRestored = "";
+    let activePresetGroupId = "", groupDraftIds = [], singleDraft = groups;
+    const controls = [];
+    const locked = () => !!state.plan && state.plan.phase !== "done";
+    const busy = () => localBusy || !!state.busy;
+    const blocked = () => busy() || locked() || !!state.readOnly || !!confirmed;
+    const canEdit = () => !locked() && !state.readOnly && !confirmed;
+    const feedback = node("div", void 0, "feedback"), notice = node("div", "", "notice");
+    notice.setAttribute("role", "status");
+    notice.setAttribute("aria-live", "polite");
+    feedback.append(notice);
+    body.append(feedback);
+    const section = (title) => {
+      const element = node("section");
+      element.append(node("h3", title));
+      body.append(element);
+      return element;
+    };
+    async function invoke(run) {
+      if (busy()) return;
+      localBusy = true;
+      updateControls();
+      try {
+        await run();
+      } catch (error) {
+        notice.textContent = error.message;
+      } finally {
+        localBusy = false;
+        updateControls();
+      }
+    }
+    const button = (text, action, run, cls) => {
+      const element = node("button", text, cls);
+      element.type = "button";
+      element.dataset.action = action;
+      controls.push(element);
+      element.onclick = () => {
+        if (!element.disabled) void invoke(run);
+      };
+      return element;
+    };
+    const field = (text, control) => {
+      const label = node("label", void 0, "field");
+      label.append(node("span", text), control);
+      return label;
+    };
+    const appsSection = section("目标应用"), publisherText = node("p", "", "meta"), selectionText = node("p", "", "muted");
+    const search = node("input");
+    search.type = "search";
+    search.className = "search";
+    search.placeholder = "按应用名称、包名或 App ID 筛选";
+    search.setAttribute("aria-label", "筛选目标应用");
+    search.oninput = () => {
+      appFilter = search.value.trim().toLowerCase();
+      renderApps();
+    };
+    const appList = node("div", void 0, "app-list");
+    const appActions = node("div", void 0, "actions");
+    appActions.append(button("重新识别应用", "identify", actions.identify), button("全选识别应用", "apps-all", async () => {
+      if (!canEdit()) return;
+      selected = (state.catalog?.apps ?? []).map((app) => app.appId);
+      renderApps();
+      updateControls();
+    }), button("清空选择", "apps-clear", async () => {
+      if (!canEdit()) return;
+      selected = [];
+      renderApps();
+      updateControls();
+    }));
+    appsSection.append(publisherText, search, appList, appActions, selectionText);
+    const groupSection = section("预设组"), groupSelect = node("select");
+    groupSelect.setAttribute("aria-label", "预设组");
+    const groupName = node("input");
+    groupName.maxLength = 60;
+    groupName.setAttribute("aria-label", "预设组名称");
+    groupName.placeholder = "给多个已有预设的组合命名";
+    const groupPresetSelect = node("select");
+    groupPresetSelect.setAttribute("aria-label", "加入预设组的预设");
+    const members = node("ol"), groupSource = node("p", "", "meta"), groupActions = node("div", void 0, "actions");
+    groupSelect.onchange = () => {
+      const saved = state.presetGroups?.find((item) => item.id === groupSelect.value);
+      groupName.value = saved?.name ?? "";
+      groupDraftIds = [...saved?.presetIds ?? []];
+      renderMembers();
+      updateControls();
+    };
+    groupName.oninput = updateControls;
+    groupPresetSelect.onchange = updateControls;
+    groupActions.append(
+      button("新建预设组", "group-new", async () => {
+        if (!canEdit()) return;
+        groupSelect.value = "";
+        groupName.value = "";
+        groupDraftIds = [];
+        renderMembers();
+        updateControls();
+      }),
+      button("加入组", "group-add-preset", async () => {
+        if (!canEdit()) return;
+        const id = groupPresetSelect.value;
+        if (!state.templates?.some((item) => item.id === id)) throw new Error("请先选择已有预设");
+        if (groupDraftIds.includes(id)) throw new Error("该预设已经在组内");
+        groupDraftIds.push(id);
+        renderMembers();
+        updateControls();
+      }),
+      button("保存预设组", "group-save", async () => {
+        if (!canEdit()) return;
+        const saved = await actions.savePresetGroup(groupName.value, groupDraftIds, groupSelect.value || void 0);
+        groupSelect.value = saved.id;
+        groupName.value = saved.name;
+        groupDraftIds = [...saved.presetIds];
+        renderMembers();
+        if (activePresetGroupId === saved.id) {
+          groups = resolveGroup(saved.id);
+          renderGroups();
+        }
+        notice.textContent = `已保存预设组「${saved.name}」`;
+      }),
+      button("使用预设组", "group-use", async () => {
+        if (!canEdit()) return;
+        const definition = state.presetGroups?.find((item) => item.id === groupSelect.value);
+        if (!definition) throw new Error("请先保存或选择预设组");
+        if (!activePresetGroupId) singleDraft = structuredClone(groups);
+        groups = resolveGroup(definition.id);
+        activePresetGroupId = definition.id;
+        renderGroups();
+        updateControls();
+        notice.textContent = `已选择预设组「${definition.name}」，按组内预设顺序执行。`;
+      }),
+      button("删除预设组", "group-delete", async () => {
+        if (!canEdit()) return;
+        const id = groupSelect.value;
+        await actions.deletePresetGroup(id);
+        if (activePresetGroupId === id) {
+          activePresetGroupId = "";
+          groups = singleDraft;
+          renderGroups();
+        }
+        groupName.value = "";
+        groupDraftIds = [];
+        renderMembers();
+        notice.textContent = "预设组已删除，组内预设已保留";
+      })
+    );
+    groupSection.append(
+      field("已保存的预设组", groupSelect),
+      field("预设组名称", groupName),
+      field("选择已有预设", groupPresetSelect),
+      members,
+      groupActions,
+      node("p", "预设组只引用已有预设并保存顺序；被组引用的预设不可删除。", "muted"),
+      groupSource
+    );
+    const presets = section("创建预设"), presetSelect = node("select");
+    presetSelect.className = "preset-select";
+    presetSelect.setAttribute("aria-label", "创建预设");
+    const presetName = node("input");
+    presetName.maxLength = 60;
+    presetName.placeholder = "给这一套组合任务命名";
+    presetName.setAttribute("aria-label", "预设名称");
+    const bindingText = node("p", "", "muted");
+    presetSelect.onchange = () => {
+      presetName.value = state.templates?.find((item) => item.id === presetSelect.value)?.name ?? "";
+      updateControls();
+    };
+    presetName.oninput = updateControls;
+    const load = () => async () => {
+      if (!canEdit()) return;
+      const preset = state.templates?.find((item) => item.id === presetSelect.value);
+      if (!preset) throw new Error("请先选择预设");
+      const incoming = normalizeGroups(preset.groups);
+      groups = structuredClone(incoming);
+      activePresetGroupId = "";
+      singleDraft = groups;
+      if (!groups.length) groups = [defaultGroup()];
+      renderGroups();
+      updateControls();
+      notice.textContent = `已载入预设「${preset.name}」，请选择目标应用并核对清单。`;
+    };
+    const presetActions = node("div", void 0, "actions");
+    presetActions.append(
+      button("载入预设", "preset-load", load()),
+      button("保存为新预设", "preset-save", async () => {
+        if (!canEdit() || activePresetGroupId) return;
+        const saved = await actions.saveTemplate(presetName.value, groups);
+        presetSelect.value = saved.id;
+        presetName.value = saved.name;
+        notice.textContent = `已保存预设「${saved.name}」`;
+      }),
+      button("覆盖所选", "preset-overwrite", async () => {
+        if (!canEdit() || activePresetGroupId) return;
+        const saved = await actions.saveTemplate(presetName.value, groups, presetSelect.value);
+        presetSelect.value = saved.id;
+        notice.textContent = `已保存预设「${saved.name}」`;
+      }),
+      button("删除预设", "preset-delete", async () => {
+        if (!canEdit()) return;
+        await actions.deleteTemplate(presetSelect.value);
+        presetName.value = "";
+        notice.textContent = "预设已删除";
+      })
+    );
+    presets.append(field("已保存的预设", presetSelect), field("预设名称", presetName), presetActions, bindingText);
+    const editor = section("预设内容"), groupList = node("div"), editorSummary = node("p", "", "meta"), editorError = node("p", "", "error");
+    editor.append(groupList, editorSummary, editorError);
+    const singleMode = button("编辑单个预设", "single-edit", async () => {
+      if (!canEdit()) return;
+      activePresetGroupId = "";
+      groups = structuredClone(singleDraft);
+      renderGroups();
+      updateControls();
+    });
+    groupSection.append(singleMode);
+    const runSection = section("执行任务"), runActions = node("div", void 0, "actions");
+    const start = button("开始创建", "start", async () => openPreview(), "primary");
+    const pause = button("暂停", "pause", actions.pause), resume = button("继续", "resume", actions.resume);
+    const stop = button("停止", "stop", actions.stop, "danger"), verify = button("核验待确认结果", "verify", () => actions.verify(historyValue())), retry = button("重试明确失败项", "retry", actions.retry);
+    runActions.append(start, pause, resume, stop, verify, retry);
+    runSection.append(node("p", "按所选应用顺序逐个执行，每个应用完成全部任务后再进入下一个。", "muted"), runActions);
+    const results = section("执行结果与历史"), history = node("select");
+    history.setAttribute("aria-label", "任务历史");
+    history.multiple = true;
+    history.size = 4;
+    history.style.width = "100%";
+    history.onchange = () => {
+      resultPage = 0;
+      void invoke(() => actions.viewHistory(historyValue()));
+    };
+    const restore = button("恢复所选任务", "history-restore", async () => {
+      await actions.restoreHistory(historyValue());
+      for (const item of history.options) item.selected = item.value === "";
+      await actions.viewHistory("");
+      renderResults();
+    });
+    const enrich = button("补充/复核历史信息", "history-enrich", () => actions.enrichHistory(historyValue(), currentResultFilter()));
+    const resultFilters = node("div", void 0, "actions"), resultApp = node("select"), resultGroup = node("select"), resultFormat = node("select"), resultQuery = node("input");
+    resultApp.setAttribute("aria-label", "按应用筛选结果");
+    resultGroup.setAttribute("aria-label", "按预设组筛选结果");
+    resultFormat.setAttribute("aria-label", "按广告类型筛选结果");
+    resultQuery.setAttribute("aria-label", "搜索历史名称或 ID");
+    resultQuery.placeholder = "搜索广告位名称或 ID";
+    resultFormat.append(option("", "所有广告类型"), ...Object.keys(FORMAT_ZH).map((format) => option(format, FORMAT_ZH[format])));
+    for (const control of [resultApp, resultGroup, resultFormat]) control.onchange = () => {
+      resultPage = 0;
+      renderResults();
+    };
+    resultQuery.oninput = () => {
+      resultPage = 0;
+      renderResults();
+    };
+    resultFilters.append(resultApp, resultGroup, resultFormat, resultQuery);
+    let resultPage = 0;
+    const resultPageSize = 100;
+    const meta = node("p", "", "meta"), appProgress = node("div", "", "meta"), resultScroll = node("div", void 0, "scroll");
+    const table = node("table", void 0, "result-table"), thead = node("thead"), header = node("tr");
+    for (const title of ["应用名称 / AdMob App ID", "预设组 / 批次", "来源预设", "广告位名称", "广告类型", "是否竞价", "请求底价设置", "实际底价设置", "状态", "广告位 ID", "原因 / 信息补充"]) header.append(node("th", title));
+    thead.append(header);
+    const tbody = node("tbody");
+    table.append(thead, tbody);
+    resultScroll.append(table);
+    const exportActions = node("div", void 0, "actions");
+    for (const [filter, label] of [["all", "导出全部"], ["success", "导出成功"], ["exceptions", "导出异常"]]) exportActions.append(button(label, "export-" + filter, () => actions.export(filter, historyValue(), currentResultFilter())));
+    exportActions.append(button("一键复制全部（五列）", "copy", () => actions.copy(historyValue())), button("导出脱敏诊断", "diagnostics", actions.diagnostics));
+    const pagination = node("div", void 0, "actions"), pageInfo = node("span");
+    const previousPage = node("button", "上一页结果"), nextPage = node("button", "下一页结果");
+    previousPage.type = nextPage.type = "button";
+    previousPage.onclick = () => {
+      resultPage = Math.max(0, resultPage - 1);
+      renderResults();
+    };
+    nextPage.onclick = () => {
+      resultPage++;
+      renderResults();
+    };
+    pagination.append(previousPage, pageInfo, nextPage);
+    const logs = node("details");
+    logs.append(node("summary", "查看执行日志"));
+    const log = node("pre", "", "log");
+    logs.append(log);
+    results.append(node("p", "历史可多选计划或批次，重复引用的同一批次只显示一次。", "muted"), history, restore, enrich, meta, appProgress, resultFilters, resultScroll, pagination, exportActions, logs);
+    body.append(node("div", "任务和预设保存在当前浏览器配置。停止会保留已有广告单元及提交记录。", "footer"));
+    const preview = node("dialog");
+    preview.setAttribute("aria-label", "创建预览");
+    const previewSummary = node("p", "", "meta"), previewApps = node("div", "", "meta"), previewScroll = node("div", void 0, "scroll");
+    const previewTable = node("table"), previewHead = node("thead"), previewHeader = node("tr");
+    for (const text of ["广告位名称", "广告格式", "广告类型", "频次上限", "底价", "合作平台出价"]) previewHeader.append(node("th", text));
+    previewHead.append(previewHeader);
+    const previewBody = node("tbody");
+    previewTable.append(previewHead, previewBody);
+    previewScroll.append(previewTable);
+    const closePreview = () => {
+      confirmed = void 0;
+      if (preview.open) {
+        if (typeof preview.close === "function") preview.close();
+        else preview.removeAttribute("open");
+      }
+      updateControls();
+    };
+    preview.addEventListener("cancel", (event) => {
+      event.preventDefault();
+      closePreview();
+    });
+    const confirm = button("确认创建", "confirm-create", async () => {
+      if (!confirmed || locked() || state.readOnly) return;
+      const snapshot = structuredClone(confirmed), current = getConfig();
+      if (JSON.stringify(snapshot) !== JSON.stringify(current)) {
+        closePreview();
+        throw new Error("应用或任务配置发生变化，请重新预览");
+      }
+      closePreview();
+      await actions.start(snapshot);
+    }, "primary");
+    const previewActions = node("div", void 0, "actions");
+    previewActions.append(button("取消", "cancel-preview", async () => closePreview()), confirm);
+    preview.append(node("h3", "创建预览"), previewSummary, previewApps, previewScroll, previewActions);
+    root.append(preview);
+    function getConfig() {
+      const apps = selected.map((id) => state.catalog?.apps.find((app) => app.appId === id)).filter((app) => !!app);
+      return { apps: structuredClone(apps), groups: structuredClone(normalizeGroups(groups)), ...activePresetGroupId ? { presetGroupId: activePresetGroupId } : {} };
+    }
+    function openPreview() {
+      if (locked() || state.readOnly) return;
+      const config = getConfig(), requests = flattenGroups(config.groups);
+      if (!config.apps.length || !requests.length) throw new Error("请选择应用并填写任务");
+      confirmed = structuredClone(config);
+      previewSummary.textContent = `${config.apps.length} 个应用 × 每个应用 ${requests.length} 条 = 共 ${config.apps.length * requests.length} 条创建任务`;
+      previewApps.replaceChildren(...config.apps.map((app, i) => node("p", `${i + 1}. ${app.appName} · ${app.storeId || app.platform || ""} · ${app.appId}`)));
+      previewBody.replaceChildren(...requests.map((request) => {
+        const row = node("tr"), media = request.partnerBidding ? "不适用" : MEDIA_DEFAULTS[request.format].join(" + ");
+        const frequency = request.partnerBidding || ["banner", "native"].includes(request.format) ? "不适用" : "已停用";
+        const floor = request.partnerBidding ? "不适用" : request.mode === "manual" ? request.floor + " USD / 千次" : MODE_ZH[request.mode];
+        for (const value of [request.name, FORMAT_ZH[request.format], media, frequency, floor, request.partnerBidding ? "已勾选" : "未勾选"]) row.append(node("td", value));
+        return row;
+      }));
+      if (typeof preview.showModal === "function") preview.showModal();
+      else preview.setAttribute("open", "");
+      updateControls();
+    }
+    function renderApps() {
+      const catalog = state.catalog;
+      publisherText.textContent = catalog ? `发布商 ${catalog.publisherId} · 已识别 ${catalog.apps.length}/${catalog.total} 个应用${catalog.complete ? "" : "（当前页）"}` : "请打开所有应用页或目标应用，识别后选择应用。";
+      appList.replaceChildren();
+      for (const app of catalog?.apps ?? []) {
+        if (appFilter && ![app.appName, app.appId, app.storeId ?? "", app.platform ?? ""].join(" ").toLowerCase().includes(appFilter)) continue;
+        const label = node("label", void 0, "app"), check = node("input");
+        check.type = "checkbox";
+        check.checked = selected.includes(app.appId);
+        check.disabled = blocked();
+        check.setAttribute("aria-label", `选择应用 ${app.appName} ${app.appId}`);
+        check.dataset.appId = app.appId;
+        check.onchange = () => {
+          if (blocked()) return;
+          selected = check.checked ? [...selected, app.appId] : selected.filter((id) => id !== app.appId);
+          updateControls();
+        };
+        const text = node("span", app.appName);
+        text.append(node("small", [app.platform, app.storeId, app.appId].filter(Boolean).join(" · ")));
+        label.append(check, text);
+        appList.append(label);
+      }
+      selectionText.textContent = `已选择 ${selected.length} 个应用。按选择顺序执行。`;
+    }
+    function renderGroups() {
+      editor.hidden = !!activePresetGroupId;
+      const definition = state.presetGroups?.find((item) => item.id === activePresetGroupId);
+      groupSource.textContent = activePresetGroupId ? `当前任务使用预设组「${definition?.name ?? "已确认的预设组"}」：${groups.map((group) => `${group.title ?? FORMAT_ZH[group.format]} ${group.rows.length} 条`).join(" → ")}` : "";
+      groupList.replaceChildren();
+      groups.forEach((group, groupIndex) => {
+        const number = groupIndex + 1, card = node("details", void 0, "group");
+        card.open = true;
+        card.append(node("summary", `${group.title || FORMAT_ZH[group.format]} · ${group.rows.length} 条`));
+        const content = node("fieldset");
+        content.dataset.editor = "";
+        content.disabled = blocked();
+        card.append(content);
+        const config = node("div", void 0, "config"), format = node("select"), mode = node("select");
+        format.setAttribute("aria-label", `第 ${number} 组广告格式`);
+        mode.setAttribute("aria-label", `第 ${number} 组底价模式`);
+        for (const key of Object.keys(FORMAT_ZH)) format.append(option(key, FORMAT_ZH[key]));
+        format.value = group.format;
+        for (const key of ["manual", "auto", "disabled"]) mode.append(option(key, MODE_ZH[key]));
+        mode.value = group.mode;
+        const partner = node("input");
+        partner.type = "checkbox";
+        partner.checked = group.partnerBidding;
+        partner.setAttribute("aria-label", `第 ${number} 组合作平台出价`);
+        partner.disabled = group.format === "rewarded-interstitial";
+        mode.disabled = group.partnerBidding || group.prefixEnabled;
+        const prefixEnabled = node("input");
+        prefixEnabled.type = "checkbox";
+        prefixEnabled.checked = group.prefixEnabled;
+        prefixEnabled.setAttribute("aria-label", `第 ${number} 组批量应用前缀`);
+        const prefix = node("input");
+        prefix.value = group.prefix;
+        prefix.setAttribute("aria-label", `第 ${number} 组名称前缀`);
+        prefixEnabled.disabled = prefix.disabled = group.partnerBidding || group.mode !== "manual";
+        format.onchange = () => {
+          group.format = format.value;
+          if (group.format === "rewarded-interstitial") group.partnerBidding = false;
+          renderGroups();
+          updateControls();
+        };
+        mode.onchange = () => {
+          group.mode = mode.value;
+          if (group.mode !== "manual") group.prefixEnabled = false;
+          renderGroups();
+          updateControls();
+        };
+        partner.onchange = () => {
+          group.partnerBidding = partner.checked;
+          if (partner.checked) group.prefixEnabled = false;
+          renderGroups();
+          updateControls();
+        };
+        prefixEnabled.onchange = () => {
+          group.prefixEnabled = prefixEnabled.checked;
+          renderGroups();
+          updateControls();
+        };
+        const partnerLabel = node("label", void 0, "check");
+        partnerLabel.append(partner, node("span", "合作平台出价"));
+        const prefixLabel = node("label", void 0, "check");
+        prefixLabel.append(prefixEnabled, node("span", "按底价自动命名"));
+        config.append(field("广告格式", format), field("底价模式", mode), partnerLabel, prefixLabel, field("名称前缀", prefix));
+        content.append(config);
+        const scroll = node("div", void 0, "scroll"), inputTable = node("table", void 0, "input-table"), inputHead = node("thead"), inputHeader = node("tr");
+        for (const title of ["行", "广告位名称", "底价 USD/千次", "操作"]) inputHeader.append(node("th", title));
+        inputHead.append(inputHeader);
+        const inputBody = node("tbody");
+        inputTable.append(inputHead, inputBody);
+        scroll.append(inputTable);
+        content.append(scroll);
+        const generated = [];
+        const updateNames = () => {
+          for (const { input, index } of generated) {
+            let floor = group.rows[index].floor;
+            try {
+              floor = normalizeDecimal(floor);
+            } catch {
+            }
+            input.value = group.prefixEnabled ? group.prefix.trim() + floor : group.rows[index].name;
+          }
+        };
+        group.rows.forEach((row, rowIndex) => {
+          const tr = node("tr"), name = node("input"), floor = node("input");
+          name.value = row.name;
+          floor.value = row.floor;
+          name.readOnly = group.prefixEnabled;
+          name.setAttribute("aria-label", `第 ${number} 组第 ${rowIndex + 1} 行广告位名称`);
+          floor.setAttribute("aria-label", `第 ${number} 组第 ${rowIndex + 1} 行底价 USD`);
+          floor.disabled = group.partnerBidding || group.mode !== "manual";
+          generated.push({ input: name, index: rowIndex });
+          name.oninput = () => {
+            row.name = name.value;
+            updateControls();
+          };
+          floor.oninput = () => {
+            row.floor = floor.value;
+            updateNames();
+            updateControls();
+          };
+          const nameCell = node("td"), floorCell = node("td"), removeCell = node("td");
+          nameCell.append(name);
+          floorCell.append(floor);
+          const remove = node("button", "删除");
+          remove.type = "button";
+          remove.setAttribute("aria-label", `删除第 ${number} 组第 ${rowIndex + 1} 行`);
+          remove.onclick = () => {
+            if (blocked()) return;
+            group.rows.splice(rowIndex, 1);
+            renderGroups();
+            updateControls();
+          };
+          removeCell.append(remove);
+          tr.append(node("td", String(rowIndex + 1)), nameCell, floorCell, removeCell);
+          inputBody.append(tr);
+        });
+        updateNames();
+        prefix.oninput = () => {
+          group.prefix = prefix.value;
+          updateNames();
+          updateControls();
+        };
+        const actionsRow = node("div", void 0, "actions");
+        const localButton = (text, run) => {
+          const element = node("button", text);
+          element.type = "button";
+          element.onclick = () => {
+            if (blocked()) return;
+            run();
+            renderGroups();
+            updateControls();
+          };
+          return element;
+        };
+        actionsRow.append(localButton("增加一行", () => group.rows.push({ name: "", floor: "" })));
+        content.append(actionsRow);
+        groupList.append(card);
+      });
+    }
+    function renderResults() {
+      const viewing = historyValue(), batches = viewing ? state.viewedBatches ?? [] : state.batches ?? [], allTasks = batches.flatMap((batch) => batch.tasks.map((task) => ({ batch, task })));
+      const appChoice = resultApp.value, groupChoice = resultGroup.value;
+      const appOptions = [...new Map(batches.map((batch) => [batch.identity.appId, batch.identity])).values()];
+      resultApp.replaceChildren(option("", "所有应用"), ...appOptions.map((app) => option(app.appId, app.appName + " · " + app.appId)));
+      resultApp.value = appOptions.some((app) => app.appId === appChoice) ? appChoice : "";
+      const groupOptions = [...new Map(batches.map((batch) => [batch.presetGroupId ?? "__legacy__", batch.presetGroupName ?? "未关联预设组"])).entries()];
+      resultGroup.replaceChildren(option("", "所有预设组"), ...groupOptions.map(([id, name]) => option(id, name)));
+      resultGroup.value = groupOptions.some(([id]) => id === groupChoice) ? groupChoice : "";
+      const tasks = allTasks.filter(({ batch, task }) => matchesResult(batch, task, currentResultFilter()));
+      const success = tasks.filter(({ task }) => task.status === "success" || task.status === "exists").length;
+      const phase = state.plan?.phase === "running" ? "执行中" : state.plan?.phase === "paused" ? "已暂停" : state.plan?.stoppedAt ? "已停止" : "已结束";
+      meta.textContent = allTasks.length ? `${viewing ? "历史任务" : phase} · 筛选结果 ${success}/${tasks.length} 成功 · 共 ${allTasks.length} 条${state.plan && !viewing ? " · 计划 " + state.plan.id : ""}` : "暂无任务结果";
+      appProgress.replaceChildren(...batches.map((batch) => node("p", `${batch.identity.appName}：${batch.tasks.filter((task) => ["success", "exists"].includes(task.status)).length}/${batch.tasks.length} 成功`)));
+      resultPage = Math.min(resultPage, Math.max(0, Math.ceil(tasks.length / resultPageSize) - 1));
+      previousPage.disabled = resultPage === 0;
+      nextPage.disabled = (resultPage + 1) * resultPageSize >= tasks.length;
+      pageInfo.textContent = tasks.length ? `${resultPage * resultPageSize + 1}–${Math.min(tasks.length, (resultPage + 1) * resultPageSize)} / ${tasks.length}` : "0 条";
+      tbody.replaceChildren(...tasks.slice(resultPage * resultPageSize, (resultPage + 1) * resultPageSize).map(({ batch, task }) => {
+        const request = taskSettings(batch, task), tr = node("tr");
+        const requested = request.partnerBidding ? "不适用（竞价）" : request.mode === "manual" ? "人工底价 · " + request.floor + " USD / 千次" : MODE_ZH[request.mode];
+        const actual = task.actual, saved = !actual?.mode ? "未读取" : actual.mode === "partner-bidding" ? "不适用（竞价）" : actual.mode === "manual" ? `人工底价 · ${actual.floor ?? "未知金额"} ${actual.currency ?? "未知币种"} / 千次` : MODE_ZH[actual.mode] ?? "未知模式";
+        const status = node("td", STATUS_ZH[task.status], ["success", "exists"].includes(task.status) ? "good" : ["failed", "uncertain", "created-unverified"].includes(task.status) ? "bad" : "");
+        const idCell = node("td", task.actual?.unitId || "—");
+        if ((viewing ? state.plan?.phase !== "running" : state.plan?.phase === "paused") && task.intentAt && !task.actual?.unitId && ["uncertain", "created-unverified", "submitting", "verifying"].includes(task.status)) {
+          const input = node("input");
+          input.dataset.observedId = batch.identity.publisherId;
+          input.setAttribute("aria-label", `${batch.identity.appName} ${task.name} 已观察到的广告位 ID`);
+          input.placeholder = "成功说明中的广告位 ID";
+          const record = node("button", "记录 ID 并核验");
+          record.type = "button";
+          record.dataset.action = "record-observed-id";
+          record.disabled = true;
+          input.oninput = updateControls;
+          record.onclick = () => {
+            if (!record.disabled) void invoke(() => actions.recordId(batch.id, task.id, input.value.trim()));
+          };
+          idCell.append(input, record);
+        }
+        const appCell = node("td", batch.identity.appName);
+        appCell.append(node("p", batch.identity.appId, "muted"));
+        const groupCell = node("td", batch.presetGroupName ?? "未关联预设组");
+        groupCell.append(node("p", batch.id, "muted"));
+        const bidding = node("td", request.partnerBidding ? "是" : "否");
+        bidding.append(node("p", "实际：" + (actual?.partnerBidding === void 0 ? "未读取" : actual.partnerBidding ? "是" : "否"), "muted"));
+        tr.append(appCell, groupCell, node("td", task.presetName ?? "未记录"), node("td", task.name), node("td", FORMAT_ZH[request.format] ?? "未知"), bidding, node("td", requested), node("td", saved), status, idCell, node("td", [task.reason, task.historyCheckError, task.historyCheckedAt ? "信息核对：" + new Date(task.historyCheckedAt).toLocaleString() : ""].filter(Boolean).join("\n")));
+        return tr;
+      }));
+      log.textContent = tasks.flatMap(({ batch, task }) => task.logs.map((entry) => `${entry.at} [${batch.identity.appName} / ${task.name}] ${STATUS_ZH[entry.step] ?? entry.step} ${entry.message}`)).slice(-200).join("\n");
+    }
+    function historyValue() {
+      return [...history.selectedOptions].map((option2) => option2.value).filter(Boolean).join("|");
+    }
+    function currentResultFilter() {
+      return { appId: resultApp.value || void 0, presetGroupId: resultGroup.value || void 0, format: resultFormat.value || void 0, query: resultQuery.value.trim() || void 0 };
+    }
+    function updateControls() {
+      const isBlocked = blocked();
+      let error = "", count = 0;
+      try {
+        count = flattenGroups(groups).length;
+      } catch (reason) {
+        error = reason.message;
+      }
+      editorError.textContent = error;
+      editorSummary.textContent = `${groups.length} 组 · 每个应用 ${count} 条 · 总计 ${count * selected.length} 条`;
+      selectionText.textContent = `已选择 ${selected.length} 个应用。按选择顺序执行。`;
+      for (const element of controls) element.disabled = busy();
+      for (const element of [presetSelect, presetName, search]) element.disabled = isBlocked;
+      for (const element of groupList.querySelectorAll("fieldset")) element.disabled = isBlocked;
+      for (const element of appList.querySelectorAll("input")) element.disabled = isBlocked;
+      start.disabled = isBlocked || !!historyValue() || !!error || !count || !selected.length;
+      for (const action of ["apps-all", "apps-clear", "preset-load", "preset-save", "preset-overwrite", "preset-delete"]) {
+        const element = controls.find((button2) => button2.dataset.action === action);
+        element.disabled = isBlocked;
+        if (action.startsWith("preset-") && !["preset-save"].includes(action)) element.disabled ||= !presetSelect.value;
+        if (["preset-save", "preset-overwrite"].includes(action)) element.disabled ||= !presetName.value.trim() || !!error;
+        if (["preset-save", "preset-overwrite"].includes(action)) element.disabled ||= !!activePresetGroupId;
+      }
+      const bindings = (state.presetGroups ?? []).filter((group) => group.presetIds.includes(presetSelect.value)).map((group) => group.name);
+      const deletePresetButton = controls.find((button2) => button2.dataset.action === "preset-delete");
+      deletePresetButton.disabled ||= bindings.length > 0;
+      deletePresetButton.title = bindings.length ? "被预设组引用：" + bindings.join("、") : "";
+      bindingText.textContent = bindings.length ? "已绑定预设组：" + bindings.join("、") + "。此预设不能删除。" : "";
+      for (const element of [groupSelect, groupName, groupPresetSelect]) element.disabled = isBlocked;
+      for (const element of members.querySelectorAll("button")) element.disabled = isBlocked;
+      for (const action of ["group-new", "group-add-preset", "group-save", "group-use", "group-delete", "single-edit"]) {
+        const element = controls.find((button2) => button2.dataset.action === action);
+        element.disabled = isBlocked;
+        if (["group-use", "group-delete"].includes(action)) element.disabled ||= !groupSelect.value;
+        if (action === "group-add-preset") element.disabled ||= !groupPresetSelect.value;
+        if (action === "group-save") element.disabled ||= !groupName.value.trim() || groupDraftIds.length < 2;
+        if (action === "single-edit") element.disabled ||= !activePresetGroupId;
+      }
+      pause.disabled ||= state.readOnly || state.plan?.phase !== "running";
+      const unresolved2 = (state.batches ?? []).some((batch) => batch.tasks.some((task) => ["uncertain", "created-unverified", "submitting", "verifying"].includes(task.status)));
+      resume.disabled ||= state.readOnly || !!historyValue() || state.plan?.phase !== "paused" || !!state.plan?.stoppedAt || unresolved2;
+      const canVerifyHistory = !!historyValue() && (state.viewedBatches ?? []).some((batch) => batch.tasks.some((task) => !["success", "exists"].includes(task.status) && !!task.intentAt));
+      stop.disabled ||= state.readOnly || !locked();
+      verify.disabled ||= state.readOnly || (historyValue() ? state.plan?.phase === "running" || !canVerifyHistory : state.plan?.phase !== "paused" || !unresolved2);
+      enrich.disabled ||= state.readOnly || state.plan?.phase === "running" || !(historyValue() ? state.viewedBatches : state.batches)?.some((batch) => batch.tasks.some((task) => !!task.actual?.unitId));
+      retry.disabled ||= state.readOnly || state.plan?.phase !== "paused" || !(state.batches ?? []).some((batch) => batch.tasks.some((task) => task.status === "failed" && !task.intentAt && !task.actual?.unitId && task.attempts < 3));
+      confirm.disabled = busy() || !confirmed || locked() || !!state.readOnly;
+      history.disabled = busy() || !!confirmed;
+      for (const input of tbody.querySelectorAll("input[data-observed-id]")) {
+        input.disabled = busy() || !!state.readOnly || state.plan?.phase === "running";
+        const record = input.nextElementSibling;
+        record.disabled = input.disabled || !new RegExp("^ca-app-" + input.dataset.observedId + "/\\d{10}$").test(input.value.trim());
+      }
+      restore.disabled ||= !historyValue() || historyValue().includes("|") || locked() || !!state.readOnly;
+    }
+    function resolveGroup(id) {
+      const definition = state.presetGroups?.find((item) => item.id === id);
+      if (!definition) throw new Error("所选预设组不存在");
+      return normalizeGroups(definition.presetIds.flatMap((presetId) => {
+        const preset = state.templates?.find((item) => item.id === presetId);
+        if (!preset) throw new Error("预设组中的预设已不存在，请先修复此组");
+        return preset.groups;
+      }));
+    }
+    function renderMembers() {
+      members.replaceChildren(...groupDraftIds.map((id, index) => {
+        const preset = state.templates?.find((item2) => item2.id === id), item = node("li", preset ? `${preset.name} · ${preset.groups.reduce((sum, group) => sum + group.rows.length, 0)} 条` : "预设不存在");
+        const local = (text, run) => {
+          const button2 = node("button", text);
+          button2.type = "button";
+          button2.disabled = blocked();
+          button2.onclick = () => {
+            if (blocked()) return;
+            run();
+            renderMembers();
+            updateControls();
+          };
+          return button2;
+        };
+        item.append(
+          local("上移", () => {
+            if (index) [groupDraftIds[index - 1], groupDraftIds[index]] = [groupDraftIds[index], groupDraftIds[index - 1]];
+          }),
+          local("下移", () => {
+            if (index < groupDraftIds.length - 1) [groupDraftIds[index + 1], groupDraftIds[index]] = [groupDraftIds[index], groupDraftIds[index + 1]];
+          }),
+          local("移出组", () => {
+            groupDraftIds.splice(index, 1);
+          })
+        );
+        return item;
+      }));
+    }
+    renderGroups();
+    renderApps();
+    updateControls();
+    return { getConfig, destroy: () => host.remove(), update(patch) {
+      state = { ...state, ...patch };
+      if (patch.notice !== void 0) notice.textContent = patch.notice;
+      if (patch.catalog) {
+        if (publisher && publisher !== patch.catalog.publisherId) {
+          selected = [];
+          closePreview();
+        }
+        publisher = patch.catalog.publisherId;
+        selected = selected.filter((id) => patch.catalog.apps.some((app) => app.appId === id));
+        if (patch.selectCurrent && !selected.length && patch.catalog.apps.length === 1) selected = [patch.catalog.apps[0].appId];
+        renderApps();
+      }
+      if (patch.restoreConfig && configWasRestored !== JSON.stringify(patch.restoreConfig)) {
+        groups = structuredClone(patch.restoreConfig.groups);
+        activePresetGroupId = patch.restoreConfig.presetGroupId ?? "";
+        selected = patch.restoreConfig.apps.map((app) => app.appId);
+        configWasRestored = JSON.stringify(patch.restoreConfig);
+        renderGroups();
+        renderApps();
+      }
+      if (patch.templates) {
+        const value = presetSelect.value;
+        presetSelect.replaceChildren(option("", "请选择预设"), ...patch.templates.map((item) => option(item.id, item.name)));
+        presetSelect.value = patch.templates.some((item) => item.id === value) ? value : "";
+        const memberValue = groupPresetSelect.value;
+        groupPresetSelect.replaceChildren(option("", "请选择已有预设"), ...patch.templates.map((item) => option(item.id, item.name)));
+        groupPresetSelect.value = memberValue;
+        renderMembers();
+      }
+      if (patch.presetGroups) {
+        const value = groupSelect.value;
+        groupSelect.replaceChildren(option("", "新建或选择预设组"), ...patch.presetGroups.map((item) => option(item.id, item.name)));
+        groupSelect.value = patch.presetGroups.some((item) => item.id === value) ? value : "";
+        renderMembers();
+      }
+      if (patch.history) {
+        const values = new Set(historyValue().split("|"));
+        history.replaceChildren(option("", "当前计划"), ...patch.history.map((item) => option(item.id, item.label)));
+        for (const item of history.options) item.selected = values.has(item.value);
+        if (![...history.selectedOptions].some((item) => item.value)) history.options[0].selected = true;
+      }
+      if (patch.batches || patch.plan || patch.viewedBatches) renderResults();
+      updateControls();
+    } };
+  }
+
+  // workspace:src/preset-groups.ts
+  var validId = (id) => typeof id === "string" && /^[\w-]{20,80}$/.test(id);
+  function listPresetGroups() {
+    return GM_listValues().filter((key) => key.startsWith(PREFIX + "preset-group:")).flatMap((key) => {
+      const saved = get(key.slice(PREFIX.length), void 0);
+      if (!saved || saved.schema !== 1 || !validId(saved.id) || key !== PREFIX + "preset-group:" + saved.id || typeof saved.name !== "string" || !saved.name.trim() || saved.name.length > 60 || !Array.isArray(saved.presetIds) || saved.presetIds.length < 2 || saved.presetIds.length > 100 || !saved.presetIds.every(validId) || new Set(saved.presetIds).size !== saved.presetIds.length || typeof saved.createdAt !== "string" || typeof saved.updatedAt !== "string") return [];
+      return [{ schema: 1, id: saved.id, name: saved.name, presetIds: [...saved.presetIds], createdAt: saved.createdAt, updatedAt: saved.updatedAt }];
+    }).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.name.localeCompare(b.name));
+  }
+  function resolvePresetGroup(id) {
+    const definition = listPresetGroups().find((item) => item.id === id);
+    if (!definition) throw new Error("所选预设组不存在");
+    const presets = listPresets();
+    const groups = definition.presetIds.map((presetId) => {
+      const preset = presets.find((item) => item.id === presetId);
+      if (!preset) throw new Error(`预设组「${definition.name}」包含已不存在的预设，请先修复此组`);
+      return { ...preset.config, title: preset.name, presetId: preset.id };
+    });
+    return { definition, groups: normalizeGroups(groups) };
+  }
+  function savePresetGroup(name, presetIds, id) {
+    name = name.trim();
+    if (!name || name.length > 60) throw new Error("预设组名称应为 1～60 个字符");
+    if (!Array.isArray(presetIds) || presetIds.length < 2 || presetIds.length > 100 || !presetIds.every(validId) || new Set(presetIds).size !== presetIds.length) throw new Error("预设组至少包含两个不同的已有预设");
+    const presets = listPresets();
+    if (presetIds.some((id2) => !presets.some((preset) => preset.id === id2))) throw new Error("只能将已有预设加入预设组，请先保存单个预设");
+    const catalog = listPresetGroups(), previous = id ? catalog.find((item) => item.id === id) : void 0;
+    if (id && !previous) throw new Error("所选预设组已不存在");
+    if (catalog.some((item) => item.name === name && item.id !== id)) throw new Error("已有同名预设组");
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const saved = { schema: 1, id: previous?.id ?? uuid(), name, presetIds: [...presetIds], createdAt: previous?.createdAt ?? now, updatedAt: now };
+    set("preset-group:" + saved.id, saved);
+    return structuredClone(saved);
+  }
+  function deletePresetGroup(id) {
+    if (!listPresetGroups().some((item) => item.id === id)) throw new Error("所选预设组不存在");
+    GM_deleteValue(PREFIX + "preset-group:" + id);
+    if (get("preset-group:" + id, void 0) !== void 0) throw new Error("删除预设组未完成");
+  }
+  async function catalogMutation(run) {
+    if (!navigator.locks) throw new Error("当前环境不支持配置互斥，无法安全修改预设");
+    return navigator.locks.request("admob-preset-catalog", { mode: "exclusive" }, run);
+  }
+
+  // workspace:src/serial-controller.ts
+  var planKey = (publisher, id) => "plan:" + publisher + ":" + id;
+  var validId2 = (value) => /^[\w-]{20,80}$/.test(value);
+  var finished = (task) => ["success", "exists"].includes(task.status);
+  var unresolved = (task) => !finished(task) && needsVerification(task);
+  var SerialController = class {
     id = uuid();
     panel;
-    identity;
-    batch;
-    slots = /* @__PURE__ */ new Map();
-    lockRelease;
+    plan;
+    batches = [];
+    catalog;
+    currentIdentity;
+    release;
     lockedPublisher = "";
-    tickBusy = false;
-    actionBusy = false;
-    reportTickPending = false;
-    preflightSignature = "";
-    lastSubmit = 0;
-    lastIdentityCheck = 0;
-    errors = 0;
-    localBusy = false;
-    probing = false;
-    reportWork = /* @__PURE__ */ new Map();
-    handledReports = /* @__PURE__ */ new Set();
-    grantTail = Promise.resolve();
-    cleanupWork = /* @__PURE__ */ new Map();
-    identityWork;
-    cleanupError;
-    archives = /* @__PURE__ */ new Map();
-    archiveWork = /* @__PURE__ */ new Map();
-    selectedHistoryId;
+    busy = false;
+    pumping = false;
+    readOnly = false;
+    disposed = false;
+    viewed = [];
+    interval;
+    adapter;
     constructor(adapter) {
       this.adapter = adapter;
     }
     async init() {
-      this.panel = mountPanel({
-        identify: () => this.action(async () => {
-          await this.identify();
-          if (!this.batch) await this.load();
-        }),
-        preflight: (c) => this.action(() => this.preflight(c)),
-        start: (c) => this.action(() => this.start(c)),
-        pause: () => this.pause("用户暂停"),
+      this.panel = mountWorkspace({
+        identify: () => this.action(() => this.identify()),
+        start: (config) => this.action(() => this.start(config)),
+        pause: async () => this.pause("用户暂停"),
         resume: () => this.action(() => this.resume()),
-        stop: () => this.stop(),
+        stop: async () => this.stop(),
+        verify: (historyId) => this.action(() => this.verify(historyId)),
         retry: () => this.action(() => this.retry()),
-        verify: () => this.action(() => this.verify()),
-        recordObservedId: (taskId, unitId) => this.action(() => this.recordObservedId(taskId, unitId)),
-        verifyHistory: (id) => this.action(() => this.verifyHistory(id)),
-        recordHistoryObservedId: (id, taskId, unitId) => this.action(() => this.recordHistoryObservedId(id, taskId, unitId)),
-        history: async () => this.refreshHistory(),
-        viewHistory: async (id) => {
-          this.selectedHistoryId = id;
-          this.panel.update({ historyBatch: id ? this.readHistory(id) : void 0 });
+        recordId: (batchId, taskId, id) => this.action(() => this.recordId(batchId, taskId, id)),
+        enrichHistory: (id, filter) => this.action(() => this.enrichHistory(id, filter)),
+        saveTemplate: async (name, groups, id) => {
+          this.requireEditable();
+          const saved = await catalogMutation(() => saveTemplate(name, groups, id));
+          this.refreshTemplates();
+          return saved;
         },
-        degrade: async () => {
-          this.requireBatch();
-          await this.pause("用户降级单页");
-          this.batch.execution = "single";
-          this.batch.concurrency = 1;
-          this.save();
-          this.notice("已降级单页。旧执行页仍保留并继续收集结果；点击继续后，后续任务在当前页处理。");
+        deleteTemplate: async (id) => {
+          this.requireEditable();
+          await catalogMutation(() => deleteTemplate(id));
+          this.refreshTemplates();
         },
-        switchToPaged: () => this.action(() => this.switchToPaged()),
-        export: async (filter, id) => {
-          const batch = id ? this.readHistory(id) : this.batch;
-          if (!batch) throw new Error("没有可导出的批次");
-          download("AdMob-" + batch.id + "-" + filter + ".csv", exportCsv(batch, filter), "text/csv;charset=utf-8");
+        savePresetGroup: async (name, ids, id) => {
+          this.requireEditable();
+          const saved = await catalogMutation(() => savePresetGroup(name, ids, id));
+          this.refreshTemplates();
+          return saved;
         },
-        copy: async (id) => {
-          const batch = id ? this.readHistory(id) : this.batch;
-          if (!batch) throw new Error("没有可复制的批次");
-          GM_setClipboard(copyPairs(batch), "text");
-          this.notice("已复制有真实广告位 ID 的名称与 ID");
+        deletePresetGroup: async (id) => {
+          this.requireEditable();
+          await catalogMutation(() => deletePresetGroup(id));
+          this.refreshTemplates();
         },
-        diagnostics: async () => this.diagnostics(),
-        probe: () => this.action(() => this.checkCrossPage(this.panel.getConfig().execution === "paged"))
+        viewHistory: (id) => this.action(() => this.viewHistory(id)),
+        restoreHistory: (id) => this.action(() => this.restoreHistory(id)),
+        export: async (filter, id, viewFilter) => this.export(filter, id, viewFilter),
+        copy: async (id) => this.copy(id),
+        diagnostics: async () => this.diagnostics()
       });
-      this.panel.update({ capabilities: "并发模式批量打开创建页，逐页核验并关闭。串行模式使用当前页。" });
+      this.refreshTemplates();
       try {
         await this.identify();
         await this.load();
-        this.refreshHistory();
-      } catch (e) {
-        this.panel.update({ identityError: e.message });
+      } catch (error) {
+        this.notice(error.message);
       }
-      setInterval(() => void this.tick().catch((e) => this.pause("调度异常：" + e.message)), 1200);
-      window.addEventListener("beforeunload", () => {
-        if (this.batch?.phase === "running") {
-          this.batch.phase = "paused";
-          this.save();
-        }
-        for (const slot of this.slots.values()) {
-          if (slot.directCreate && slot.tab && !slot.closing && this.safeToClose(slot)) {
-            const command = get("command:" + slot.id, { seq: 0 });
-            set("command:" + slot.id, { ...command, seq: command.seq + 1, close: true });
-            slot.tab.close();
-          }
-        }
-      });
+      this.interval = setInterval(() => {
+        if (this.plan?.phase === "running") void this.pump();
+      }, 1200);
+      window.addEventListener("beforeunload", this.unload);
     }
-    async action(fn) {
-      if (this.actionBusy) throw new Error("上一操作仍在进行");
-      this.actionBusy = true;
+    unload = () => {
+      if (!this.readOnly && this.plan?.phase === "running") this.pause("页面已离开，恢复后先核验再继续");
+    };
+    destroy() {
+      this.unload();
+      this.disposed = true;
+      if (this.interval) clearInterval(this.interval);
+      window.removeEventListener("beforeunload", this.unload);
+      this.release?.();
+      this.release = void 0;
+      this.panel.destroy();
+    }
+    notice(message) {
+      this.panel.update({ notice: message });
+    }
+    refreshTemplates() {
+      this.panel.update({ templates: listTemplates(), presetGroups: listPresetGroups() });
+    }
+    requireEditable() {
+      if (this.plan && this.plan.phase !== "done" || this.readOnly || this.pumping) throw new Error("请先结束或恢复当前任务");
+    }
+    publish() {
+      if (this.viewed.length) this.viewed = this.viewed.map((batch) => this.batches.find((current) => batchKey(current) === batchKey(batch)) ?? batch);
+      this.panel.update({ plan: this.plan, batches: this.batches, readOnly: this.readOnly, ...this.viewed.length ? { viewedBatches: this.viewed } : {} });
+    }
+    async action(run) {
+      if (this.busy) throw new Error("上一操作仍在进行");
+      this.busy = true;
       this.panel.update({ busy: true });
       try {
-        await fn();
+        await run();
       } finally {
-        this.actionBusy = false;
+        this.busy = false;
         this.panel.update({ busy: false });
-        if (this.reportTickPending) this.reportChanged();
       }
     }
-    reportChanged() {
-      this.reportTickPending = true;
-      this.collectArchives();
-      this.drainReports();
-      if (this.tickBusy || this.actionBusy) return;
-      this.reportTickPending = false;
-      void this.tick().catch((e) => this.pause("调度异常：" + e.message));
-    }
-    drainReports() {
-      const immediate = [];
-      for (const slot of this.slots.values()) {
-        if (slot.closing) continue;
-        const report = this.savedReport(slot);
-        if (!report || !["stage", "intent", "result", "error"].includes(report.type) || report.id === slot.lastReport || this.handledReports.has(report.id)) continue;
-        const prior = this.reportWork.get(slot.id);
-        if (prior && (prior.report.id === report.id || prior.report.type !== "intent")) {
-          if (prior.report.type !== "intent") immediate.push(prior.promise);
-          continue;
-        }
-        const batch = this.batch;
-        const work = { report, promise: Promise.resolve() };
-        this.reportWork.set(slot.id, work);
-        work.promise = Promise.resolve().then(() => this.handle(slot, report)).catch(async (error) => {
-          if (this.batch === batch) {
-            try {
-              await this.pause("报告处理异常：" + error.message);
-            } catch {
-            }
-          }
-        }).finally(() => {
-          if (this.reportWork.get(slot.id) === work) this.reportWork.delete(slot.id);
-          try {
-            const latest = this.savedReport(slot);
-            if (latest && latest.id !== report.id && !this.handledReports.has(latest.id)) this.reportChanged();
-          } catch {
-          }
-        });
-        if (report.type !== "intent") immediate.push(work.promise);
+    async acquire(publisher) {
+      if (this.release && this.lockedPublisher === publisher) return;
+      if (this.release) {
+        this.release();
+        this.release = void 0;
       }
-      return immediate;
+      this.release = await holdLock("admob-batch-controller:" + publisher);
+      this.lockedPublisher = publisher;
+      this.readOnly = false;
     }
-    addSlot(slot) {
-      this.slots.get(slot.id)?.removeReportListener?.();
-      this.slots.set(slot.id, slot);
-      slot.removeReportListener = listen("report:" + slot.id, () => this.reportChanged());
-    }
-    removeSlot(id) {
-      this.slots.get(id)?.removeReportListener?.();
-      this.slots.delete(id);
-    }
-    savedReport(slot) {
-      const assignment = slot.busy || get("command:" + slot.id, { seq: 0 }).job?.assignmentId;
-      const task = this.batch?.tasks.find((task2) => task2.assignmentId === assignment && task2.workerId === slot.id);
-      if (task) {
-        const journal = get("journal:" + assignment, void 0);
-        if (journal && journal.batchId === this.batch.id && journal.taskId === task.id && journal.assignmentId === assignment && journal.report && reportBelongs(journal.report, task, slot.id) && ["stage", "result", "error"].includes(journal.report.type)) {
-          if (journal.state === "done" && ["result", "error"].includes(journal.report.type)) return journal.report;
-          const mailbox = get("report:" + slot.id, void 0);
-          if (journal.report.actual?.unitId && !task.actual?.unitId) return journal.report;
-          if (!mailbox || !reportBelongs(mailbox, task, slot.id) || journal.report.at >= mailbox.at) return journal.report;
-          return mailbox;
-        }
+    releaseWhenIdle() {
+      if (!this.pumping && (!this.plan || this.plan.phase === "done")) {
+        this.release?.();
+        this.release = void 0;
       }
-      return get("report:" + slot.id, void 0);
     }
-    notice(text) {
-      this.panel.update({ notice: text });
+    assertActiveAvailable(publisher, acceptedPlanId, acceptedBatchId) {
+      const active = get("active:" + publisher, void 0);
+      if (active?.planId) {
+        const other = get(planKey(publisher, active.planId), void 0);
+        if (other && other.phase !== "done" && other.id !== acceptedPlanId) throw new Error("此发布商还有未完成计划，请先恢复或停止原计划");
+      } else if (active?.appId && active.id) {
+        const old = this.readBatch(publisher, active.appId, active.id);
+        if (old.phase !== "done" && old.id !== acceptedBatchId) throw new Error("此发布商还有旧批次待处理，请在任务历史中恢复原批次");
+      }
     }
-    requireBatch() {
-      if (!this.batch) throw new Error("当前没有批次，请填写清单后开始创建");
+    savePlan() {
+      if (this.plan) {
+        set(planKey(this.plan.publisherId, this.plan.id), this.plan);
+        this.publish();
+      }
     }
-    key(batch = this.batch) {
-      return "batch:" + batch.identity.publisherId + ":" + batch.identity.appId + ":" + batch.id;
+    saveBatch(batch) {
+      set(batchKey(batch), batch);
+      const index = this.batches.findIndex((current) => batchKey(current) === batchKey(batch));
+      if (index >= 0) this.batches[index] = batch;
+      this.viewed = this.viewed.map((current) => batchKey(current) === batchKey(batch) ? batch : current);
+      this.publish();
     }
-    readHistory(id) {
-      if (!this.identity || !/^[\w-]{1,100}$/.test(id)) throw new Error("批次或当前应用无效");
-      const batch = get("batch:" + this.identity.publisherId + ":" + this.identity.appId + ":" + id, void 0);
-      if (!batch || batch.schema !== 1 || batch.id !== id || !sameIdentity(batch.identity, this.identity)) throw new Error("未找到当前发布商与应用的历史批次");
+    readBatch(publisher, appId, id) {
+      if (!validId2(id)) throw new Error("批次 ID 无效");
+      const batch = get("batch:" + publisher + ":" + appId + ":" + id, void 0);
+      if (!batch || batch.schema !== 1 || batch.id !== id || batch.identity.publisherId !== publisher || batch.identity.appId !== appId) throw new Error("未找到对应应用的批次记录");
       return batch;
     }
-    refreshHistory() {
-      if (!this.identity || typeof GM_listValues !== "function") return;
-      const prefix = "abc:v1:batch:" + this.identity.publisherId + ":" + this.identity.appId + ":";
-      const history = GM_listValues().filter((key) => key.startsWith(prefix)).flatMap((key) => {
-        try {
-          return [summarizeBatch(this.readHistory(key.slice(prefix.length)))];
-        } catch {
-          return [];
-        }
-      }).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-      this.panel.update({ history });
-    }
-    save() {
-      if (this.batch) {
-        if (this.batch.phase === "done" && this.batch.startedAt && !this.batch.completedAt) this.batch.completedAt = (/* @__PURE__ */ new Date()).toISOString();
-        set(this.key(), this.batch);
-        const latestKey = "latest:" + this.batch.identity.publisherId + ":" + this.batch.identity.appId;
-        if (get(latestKey, void 0) !== this.batch.id) set(latestKey, this.batch.id);
-        this.panel.update({ batch: this.batch });
+    async identify() {
+      if (this.plan?.phase === "running" || this.pumping) throw new Error("当前计划正在执行，请先暂停再识别应用");
+      if (/^\/v2\/apps\/list\/?$/.test(location.pathname)) {
+        if (!this.adapter.scanApplications) throw new Error("当前页面暂不支持识别应用列表");
+        this.notice("正在读取所有应用及分页…");
+        this.catalog = await this.adapter.scanApplications();
+        this.currentIdentity = void 0;
+        this.panel.update({ catalog: this.catalog });
+        this.notice(`已识别 ${this.catalog.apps.length} 个应用，请选择目标应用。`);
+      } else {
+        const identity = await this.adapter.identify();
+        this.currentIdentity = identity;
+        this.catalog = { publisherId: identity.publisherId, apps: [identity], total: 1, complete: true };
+        this.panel.update({ catalog: this.catalog, selectCurrent: true });
+        this.notice("已识别当前应用；在所有应用页可以选择多个应用。");
       }
-    }
-    saveArchive(batch) {
-      if (this.batch === batch) this.save();
-      else set(this.key(batch), batch);
-      if (this.selectedHistoryId === batch.id) this.panel.update({ historyBatch: batch });
       this.refreshHistory();
     }
-    matchingCommand(batch, task) {
-      if (!task.workerId || !task.assignmentId) return void 0;
-      const command = get("command:" + task.workerId, void 0), job = command?.job;
-      return job?.batch.id === batch.id && sameIdentity(job.batch.identity, batch.identity) && job.task.id === task.id && job.workerId === task.workerId && job.assignmentId === task.assignmentId ? command : void 0;
-    }
-    archiveStopped(batch) {
-      batch.phase = "stopping";
-      for (const task of batch.tasks) if (task.status === "pending" && !task.assignmentId) transition(task, "stopped", "用户停止");
-      set(this.key(batch), batch);
-      for (const task of batch.tasks) {
-        const command = this.matchingCommand(batch, task);
-        if (!command) continue;
-        set("command:" + task.workerId, { ...command, seq: command.seq + 1, grant: void 0, blocked: "批次已停止并归档；禁止继续创建或重放原分配" });
-      }
-      for (const task of batch.tasks) if (["pending", "filling", "submitting", "verifying"].includes(task.status)) {
-        if (task.actual?.unitId && ["pending", "filling"].includes(task.status)) transition(task, "uncertain", "已取得真实 ID，转入停止批次历史核验");
-        transition(task, task.actual?.unitId ? "created-unverified" : "uncertain", "批次已停止；原分配与提交证据保留，结果转入历史核验");
-      }
-      batch.phase = "done";
-      batch.completedAt ??= (/* @__PURE__ */ new Date()).toISOString();
-      const archive = this.archives.get(batch.id) || { batch, slots: /* @__PURE__ */ new Map() };
-      archive.batch = batch;
-      this.archives.set(batch.id, archive);
-      if (this.batch === batch) this.grantTail = Promise.resolve();
-      for (const slot of [...this.slots.values()]) {
-        const assignment = slot.busy || get("command:" + slot.id, { seq: 0 }).job?.assignmentId;
-        const task = batch.tasks.find((task2) => task2.workerId === slot.id && task2.assignmentId === assignment);
-        if (!task && slot.batchId !== batch.id) continue;
-        this.removeSlot(slot.id);
-        slot.batchId = batch.id;
-        archive.slots.set(slot.id, slot);
-        if (task) slot.taskId = task.id;
-        if (task && ["success", "exists"].includes(task.status) && task.actual?.unitId) slot.busy = void 0;
-        slot.removeReportListener = listen("report:" + slot.id, () => this.collectArchives());
-      }
-      for (const task of batch.tasks) if (task.workerId && task.assignmentId && !archive.slots.has(task.workerId)) {
-        const slot = { id: task.workerId, busy: task.assignmentId, since: Date.now(), batchId: batch.id, taskId: task.id };
-        archive.slots.set(slot.id, slot);
-        slot.removeReportListener = listen("report:" + slot.id, () => this.collectArchives());
-      }
-      this.saveArchive(batch);
-      const active = get("active:" + batch.identity.publisherId, void 0);
-      if (active?.id === batch.id && active.appId === batch.identity.appId) GM_deleteValue("abc:v1:active:" + batch.identity.publisherId);
-      this.collectArchives();
-      for (const slot of archive.slots.values()) this.cleanupArchivedSlot(batch, slot);
-    }
-    collectArchives() {
-      for (const archive of this.archives.values()) for (const slot of archive.slots.values()) {
-        if (slot.closing || this.archiveWork.has(slot.id)) continue;
-        const task = archive.batch.tasks.find((task2) => task2.workerId === slot.id && task2.id === slot.taskId) || archive.batch.tasks.find((task2) => task2.workerId === slot.id && task2.assignmentId === slot.busy);
-        if (!task) continue;
-        const journal = get("journal:" + task.assignmentId, void 0), mailbox = get("report:" + slot.id, void 0);
-        const durable = journal?.batchId === archive.batch.id && journal.taskId === task.id && journal.assignmentId === task.assignmentId && journal.report && reportBelongs(journal.report, task, slot.id) ? journal.report : void 0;
-        const report = durable && (journal?.state === "done" || !mailbox || !reportBelongs(mailbox, task, slot.id) || durable.at >= mailbox.at) ? durable : mailbox;
-        if (!report || !reportBelongs(report, task, slot.id) || !["stage", "result", "error"].includes(report.type) || slot.lastReport === report.id || this.handledReports.has(report.id)) continue;
-        const work = Promise.resolve().then(() => this.handleArchived(archive.batch, slot, task, report)).catch(() => {
-        }).finally(() => {
-          this.archiveWork.delete(slot.id);
-        });
-        this.archiveWork.set(slot.id, work);
-      }
-    }
-    async handleArchived(batch, slot, task, report) {
-      if (!batch.stopRequestedAt || batch.phase !== "done" || !reportBelongs(report, task, slot.id)) return;
-      const command = this.matchingCommand(batch, task);
-      const mismatch = !!task.actual?.unitId && !!report.actual?.unitId && task.actual.unitId !== report.actual.unitId;
-      if (!["success", "exists"].includes(task.status) && !mismatch && report.actual?.unitId && new RegExp(`^ca-app-${batch.identity.publisherId}/\\d{10}$`).test(report.actual.unitId)) task.actual = { ...task.actual, ...report.actual };
-      const terminal = ["result", "error"].includes(report.type);
-      if (terminal && !["success", "exists"].includes(task.status)) {
-        let status = report.status || "uncertain";
-        if (mismatch) status = "created-unverified";
-        if (task.intentAt && status === "failed") status = task.actual?.unitId ? "created-unverified" : "uncertain";
-        if (status === "success" && (task.actual?.format !== batch.format || !sameIdentity(task.actual, batch.identity) || !matchesRequestedConfiguration(task.actual, task.floor, batch.mode, batch.partnerBidding))) status = "created-unverified";
-        if (["success", "exists"].includes(status) && ["submitting", "uncertain", "created-unverified"].includes(task.status)) transition(task, "verifying", "收集停止批次的迟到核验结果");
-        if (status === "created-unverified" && ["pending", "filling"].includes(task.status)) transition(task, "uncertain", "停止批次取得真实 ID，配置待核验");
-        transition(task, status, mismatch ? "迟到报告 ID 与原 ID 不同，保留原 ID" : report.reason || "收集停止批次的迟到结果");
-      }
-      this.saveArchive(batch);
-      if (terminal && command) {
-        command.grant = void 0;
-        command.ack = report.id;
-        command.seq++;
-        set("command:" + slot.id, command);
-        slot.busy = void 0;
-      }
-      slot.lastReport = report.id;
-      this.handledReports.add(report.id);
-      if (terminal) this.cleanupArchivedSlot(batch, slot);
-    }
-    cleanupArchivedSlot(batch, slot) {
-      if (!slot.tab || slot.busy || slot.closing) return;
-      const command = get("command:" + slot.id, { seq: 0 }), task = batch.tasks.find((task2) => task2.workerId === slot.id && (task2.id === slot.taskId || task2.assignmentId === command.job?.assignmentId));
-      if (task && !task.actual?.unitId && (task.intentAt || command.grant || !["failed", "stopped"].includes(task.status))) return;
-      if (command.job && (!task || command.job.batch.id !== batch.id || !sameIdentity(command.job.batch.identity, batch.identity) || !task.actual?.unitId && (task.intentAt || command.grant || !["failed", "stopped"].includes(task.status)))) return;
-      slot.closing = true;
-      void Promise.resolve().then(async () => {
-        set("command:" + slot.id, { ...command, seq: command.seq + 1, close: true });
-        await this.closeKnownTab(slot);
-        slot.removeReportListener?.();
-        this.archives.get(batch.id)?.slots.delete(slot.id);
-        const latest = get("command:" + slot.id, { seq: 0 });
-        if (!latest.job || latest.job.batch.id === batch.id && latest.job.assignmentId === command.job?.assignmentId) {
-          GM_deleteValue("abc:v1:command:" + slot.id);
-          GM_deleteValue("abc:v1:report:" + slot.id);
-        }
-      }).catch(() => {
-        slot.closing = false;
-      });
-    }
-    async identify() {
-      let identity;
-      try {
-        identity = await this.adapter.identify();
-      } catch (error) {
-        this.preflightSignature = "";
-        this.panel.update({ identityError: error.message, ready: false });
-        throw error;
-      }
-      if (this.batch && !sameIdentity(identity, this.batch.identity) && this.batch.phase !== "done") await this.pause("主控账号或应用已切换；批次保留在原账号和应用");
-      this.identity = identity;
-      this.panel.update({ identity, identityError: "" });
-    }
-    async acquire() {
-      if (!this.identity) throw new Error("先识别当前账号和应用");
-      if (this.batch && !["draft", "done"].includes(this.batch.phase) && !sameIdentity(this.identity, this.batch.identity)) throw new Error("原批次尚未结束，请返回其原发布商和应用；保留原账号主控锁及执行归属");
-      if (this.lockRelease && this.lockedPublisher === this.identity.publisherId) return;
-      if (this.lockRelease) {
-        this.lockRelease();
-        this.lockRelease = void 0;
-        this.lockedPublisher = "";
-      }
-      this.lockRelease = await holdLock("admob-batch-controller:" + this.identity.publisherId);
-      this.lockedPublisher = this.identity.publisherId;
-      const probeKey = "storage-probe:" + this.id;
-      set(probeKey, { nonce: this.id });
-      if (get(probeKey, { nonce: "" }).nonce !== this.id) throw new Error("GM 持久化检查失败");
-      GM_deleteValue("abc:v1:" + probeKey);
-    }
-    async load() {
-      if (!this.identity) return;
-      const id = get("latest:" + this.identity.publisherId + ":" + this.identity.appId, void 0);
-      if (!id) return;
-      const batch = get("batch:" + this.identity.publisherId + ":" + this.identity.appId + ":" + id, void 0);
-      if (!batch || batch.schema !== 1) return;
-      await this.acquire();
-      this.batch = batch;
-      batch.controllerId = this.id;
-      if (batch.phase !== "done") batch.phase = batch.stopRequestedAt ? "stopping" : batch.confirmedAt ? "paused" : "draft";
-      for (const task of batch.tasks) {
-        if (batch.partnerBidding === true) task.partnerBidding = true;
-        const remote = !!task.workerId && !task.workerId.startsWith("single:");
-        if (batch.phase !== "done" && batch.execution === "single" && task.status === "uncertain" && !task.intentAt && !task.actual && task.assignmentId && task.workerId?.startsWith("single:") && task.workerId !== "single:" + this.id) {
-          const journal2 = get("journal:" + task.assignmentId, void 0);
-          const command = get("command:" + task.workerId, void 0);
-          if (journal2?.state === "filling" && journal2.assignmentId === task.assignmentId && journal2.taskId === task.id && journal2.batchId === batch.id && !command?.grant) {
-            transition(task, "failed", "旧单页实例已结束，匹配的填表记录无提交意图、结果或许可；确认未提交，可手动重试");
-          }
-        }
-        if (!batch.stopRequestedAt && batch.phase !== "done" && remote && task.status === "filling") transition(task, "uncertain", "主控已刷新，等待原执行页报告");
-        else if (!batch.stopRequestedAt && ["filling", "submitting", "verifying"].includes(task.status)) recoverTask(task);
-        const journal = task.assignmentId ? get("journal:" + task.assignmentId, void 0) : void 0;
-        const completed = journal?.state === "done" && journal.batchId === batch.id && journal.taskId === task.id && journal.assignmentId === task.assignmentId && !!journal.report && reportBelongs(journal.report, task, task.workerId || "") && ["result", "error"].includes(journal.report.type);
-        if (batch.phase !== "done" && task.assignmentId && task.workerId && !["success", "exists", "stopped", "conflict"].includes(task.status) && (remote || completed)) {
-          this.addSlot({ id: task.workerId, busy: task.assignmentId, since: Date.now() });
-        }
-      }
-      if (batch.stopRequestedAt) {
-        this.archiveStopped(batch);
-        this.notice("已恢复已停止批次；未决结果及已知 ID 保留在历史中，可填写新清单。");
-        return;
-      }
-      this.save();
-      for (const slot of this.slots.values()) {
-        const report = this.savedReport(slot);
-        if (report && ["result", "error"].includes(report.type)) await this.handle(slot, report);
-      }
-      this.notice(batch.phase === "draft" ? "已恢复未确认草稿。检查清单后点击开始创建，将自动检查执行条件。" : batch.phase === "done" ? "已恢复已结束批次，可查看历史结果或填写新清单。" : "已恢复历史批次并暂停。提交过或结果不确定的任务只允许先核验；点击继续才会派发尚未提交的任务。");
-    }
-    signature(config) {
-      return JSON.stringify([config.format, config.partnerBidding ? "disabled" : config.mode ?? "manual", config.partnerBidding ?? false, config.concurrency, config.execution, config.rows, this.identity?.publisherId, this.identity?.appId]);
-    }
-    checkConfirmedIdentity(config) {
-      if (!config.confirmedIdentity || !this.identity || !sameIdentity(config.confirmedIdentity, this.identity)) {
-        this.preflightSignature = "";
-        this.panel.update({ ready: false });
-        throw new Error("当前账号或应用与已确认的预览不一致，请核对当前页面并重新确认创建预览");
-      }
-    }
-    workerUrl(identity, id, destination) {
-      const url = new URL(typeof location === "undefined" ? this.batch.sourceUrl : location.href);
-      url.pathname = "/v2/apps/" + identity.appId.split("~")[1] + "/adunits/" + destination;
-      url.search = "";
-      url.hash = "";
-      url.searchParams.set("__admob_batch_worker", id);
-      return url.href;
-    }
-    waitForProbe(slot, nonce, timeout = 25e3) {
-      return waitFor(() => {
-        const reply = get("report:" + slot.id, void 0);
-        return reply?.workerId === slot.id && reply.type === "hello" && reply.probe?.nonce === nonce ? reply : void 0;
-      }, timeout, "report:" + slot.id);
-    }
-    async openCreatePages(identity, taskIds, batch) {
-      if (!taskIds.length) return [];
-      const phase = batch?.phase;
-      const nonce = uuid(), lockName = "admob-batch-probe:" + nonce;
-      const release = await holdLock(lockName);
-      const slots = [];
-      const checkBatch = () => {
-        if (batch && (this.batch !== batch || batch.phase !== phase || batch.stopRequestedAt)) throw new Error("批次已变化，停止打开创建页");
-      };
-      try {
-        if (typeof document !== "undefined" && document.getElementById("abc-panel-host")?.hasAttribute("data-manual-tabs")) throw new WorkerCapabilityUnavailable("当前环境无法自动打开创建页");
-        this.notice(`正在批量打开 ${taskIds.length} 个广告单元创建页…`);
-        for (const taskId of [...taskIds].reverse()) {
-          checkBatch();
-          const slot = { id: uuid(), since: Date.now(), identity, batchId: batch?.id, taskId, directCreate: true };
-          slots.push(slot);
-          set("command:" + slot.id, { seq: 1, probe: { nonce, lockName, identify: false } });
-          slot.tab = GM_openInTab(this.workerUrl(identity, slot.id, "create"), { active: true, insert: true, setParent: true });
-          if (!slot.tab || typeof slot.tab.focus !== "function") throw new WorkerCapabilityUnavailable("浏览器无法切换到批量打开的创建页");
-          this.addSlot(slot);
-        }
-        const replies = await Promise.allSettled(slots.map((slot) => this.waitForProbe(slot, nonce, 5e3)));
-        for (const [index, reply] of replies.entries()) {
-          checkBatch();
-          const slot = slots[index];
-          let hello = reply.status === "fulfilled" ? reply.value : get("report:" + slot.id, void 0);
-          if (hello?.workerId !== slot.id || hello.type !== "hello" || hello.probe?.nonce !== nonce) {
-            slot.tab.focus();
-            hello = await this.waitForProbe(slot, nonce, 2e4).catch(() => {
-              throw new WorkerCapabilityUnavailable("创建页启动超时，未提交广告位");
-            });
-          }
-          if (!hello.probe?.locked) throw new WorkerCapabilityUnavailable("创建页跨页锁检查未通过");
-          slot.lastReport = hello.id;
-          slot.probePassed = true;
-        }
-        checkBatch();
-        return slots.reverse();
-      } catch (error) {
-        await Promise.allSettled(slots.map((slot) => this.closeProbe(slot)));
-        throw error;
-      } finally {
-        release();
-      }
-    }
-    async warmPaged() {
-      const batch = this.batch;
-      const opened = new Set([...this.slots.values()].filter((slot) => slot.batchId === batch.id && slot.probePassed && !slot.closing && !slot.tab?.closed).map((slot) => slot.taskId));
-      const tasks = batch.tasks.filter((task) => task.status === "pending" && !task.assignmentId && !task.intentAt && !task.actual?.unitId && !opened.has(task.id));
-      await this.openCreatePages(batch.identity, tasks.map((task) => task.id), batch);
-    }
-    async activatePagedSlot(slot) {
-      if (!slot.tab || typeof slot.tab.focus !== "function" || slot.tab.closed) throw new Error("创建页缺少可用的前台切换句柄，未提交任务");
-      const nonce = uuid(), command = get("command:" + slot.id, { seq: 0 });
-      set("command:" + slot.id, { ...command, seq: command.seq + 1, activate: { nonce } });
-      slot.tab.focus();
-      const report = await waitFor(() => {
-        const value = get("report:" + slot.id, void 0);
-        return value?.workerId === slot.id && value.type === "active" && value.activation?.nonce === nonce && value.activation.visible ? value : void 0;
-      }, 1e4, "report:" + slot.id);
-      if (report.activation?.error) throw new Error("执行页前台切换失败：" + report.activation.error);
-      if (slot.directCreate && slot.identity) {
-        const challenge = uuid(), lockName = "admob-batch-probe:" + challenge;
-        const release = await holdLock(lockName);
-        try {
-          set("command:" + slot.id, { seq: command.seq + 2, probe: { nonce: challenge, lockName, createIdentity: slot.identity } });
-          const reply = await this.waitForProbe(slot, challenge);
-          if (reply.probe?.error) throw new Error("创建页检查失败：" + reply.probe.error);
-          if (!reply.probe?.locked || !reply.probe.notifications || !reply.probe.identity || !sameIdentity(reply.probe.identity, slot.identity)) throw new Error("创建页的账号、应用或跨页通信检查未通过");
-          slot.lastReport = reply.id;
-        } finally {
-          release();
-        }
-      }
-    }
-    safeToClose(slot) {
-      if (slot.busy || slot.id.startsWith("single:")) return false;
-      const command = get("command:" + slot.id, { seq: 0 });
-      if (!command.job) return true;
-      const job = command.job, batch = get("batch:" + job.batch.identity.publisherId + ":" + job.batch.identity.appId + ":" + job.batch.id, void 0);
-      const task = batch?.tasks.find((row) => row.id === job.task.id && row.assignmentId === job.assignmentId && row.workerId === slot.id);
-      if (!task) return false;
-      if (task.actual?.unitId) return true;
-      if (task.intentAt || command.grant || !["failed", "stopped"].includes(task.status)) return false;
-      const journal = get("journal:" + job.assignmentId, void 0);
-      return !!command.blocked || !!(journal?.state === "done" && journal.batchId === batch.id && journal.taskId === task.id && journal.assignmentId === job.assignmentId && journal.report && reportBelongs(journal.report, task, slot.id) && journal.report.type === "error" && !journal.report.actual?.unitId);
-    }
-    async closeKnownTab(slot) {
-      if (!slot.tab) throw new Error("无法确认执行页的自有关闭句柄，保留该页及任务记录");
-      const tab = slot.tab, previous = tab.onclose;
-      await new Promise((resolve, reject) => {
-        let settled = false;
-        const finish = (error) => {
-          if (settled) return;
-          settled = true;
-          clearInterval(poll);
-          clearTimeout(timer);
-          tab.onclose = previous;
-          error ? reject(error) : resolve();
-        };
-        const check = () => {
-          if (tab.closed) finish();
-        };
-        const poll = setInterval(check, 250), timer = setTimeout(() => {
-          if (tab.closed) finish();
-          else finish(new Error("执行页尚未确认关闭，已停止开启下一页"));
-        }, 1e4);
-        tab.onclose = () => {
-          try {
-            previous?.();
-          } finally {
-            check();
-          }
-        };
-        try {
-          tab.close();
-          check();
-        } catch (error) {
-          finish(error);
-        }
-      });
-    }
-    scheduleCleanup(slot) {
-      if (this.cleanupError || slot.closing || this.cleanupWork.has(slot.id) || !this.safeToClose(slot)) return;
-      const batch = this.batch;
-      slot.closing = true;
-      const work = Promise.resolve().then(async () => {
-        const command = get("command:" + slot.id, { seq: 0 });
-        if (slot.tab) {
-          set("command:" + slot.id, { ...command, seq: command.seq + 1, close: true });
-          await this.closeKnownTab(slot);
-        } else {
-          const seq = command.closeAfterReload ? command.seq : command.seq + 1;
-          if (!command.closeAfterReload) set("command:" + slot.id, { ...command, seq, close: true, closeAfterReload: true });
-          await waitFor(() => {
-            const report = get("report:" + slot.id, void 0);
-            return report?.workerId === slot.id && report.type === "closed" && report.closingSeq === seq ? report : void 0;
-          }, 1e4, "report:" + slot.id);
-          await navigator.locks.request("admob-batch-worker:" + slot.id, { signal: AbortSignal.timeout(1e4) }, () => {
+    refreshHistory() {
+      if (!this.catalog) return;
+      const publisher = this.catalog.publisherId, history = [];
+      for (const key of GM_listValues()) {
+        if (key.startsWith(PREFIX + "plan:" + publisher + ":")) {
+          const plan = get(key.slice(PREFIX.length), void 0);
+          if (plan?.schema === 2 && validId2(plan.id)) history.push({ id: "plan:" + plan.id, label: `${plan.presetGroupName ?? "单预设计划"} · ${plan.apps.length} 个应用 · ${plan.phase === "done" ? "已结束" : "待处理"} · ${plan.createdAt} · ${plan.id}`, at: plan.createdAt });
+        } else if (key.startsWith(PREFIX + "batch:" + publisher + ":")) {
+          const batch = get(key.slice(PREFIX.length), void 0);
+          if (batch?.schema === 1 && !batch.planId && validId2(batch.id)) history.push({
+            id: "batch:" + batch.identity.appId + ":" + batch.id,
+            label: `${batch.identity.appName} · 旧批次 ${batch.tasks.filter(finished).length}/${batch.tasks.length} 成功 · ${batch.id}`,
+            at: batch.createdAt
           });
         }
-        this.removeSlot(slot.id);
-        GM_deleteValue("abc:v1:command:" + slot.id);
-        GM_deleteValue("abc:v1:report:" + slot.id);
-      }).catch(async (error) => {
-        slot.closing = false;
-        this.cleanupError = error;
-        if (this.batch === batch) {
-          try {
-            await this.pause("执行页清理未完成：" + error.message);
-          } catch {
-          }
-        }
-      }).finally(() => {
-        this.cleanupWork.delete(slot.id);
-        this.reportChanged();
+      }
+      this.panel.update({ history: history.sort((a, b) => b.at.localeCompare(a.at)).map(({ id, label }) => ({ id, label })) });
+    }
+    async load() {
+      if (!this.catalog) return;
+      const id = get("latest-plan:" + this.catalog.publisherId, void 0);
+      if (!id || !validId2(id)) return;
+      const saved = get(planKey(this.catalog.publisherId, id), void 0);
+      if (!saved || saved.schema !== 2 || saved.id !== id || saved.publisherId !== this.catalog.publisherId) return;
+      validateTargets(saved.apps);
+      normalizeGroups(saved.groups);
+      if (!Array.isArray(saved.batches) || saved.batches.length !== saved.apps.length || saved.batches.some((ref, index) => ref.appId !== saved.apps[index].appId) || new Set(saved.batches.map((ref) => ref.id)).size !== saved.batches.length) throw new Error("计划的应用顺序或批次归属损坏，已阻止执行");
+      const requests = flattenGroups(saved.groups);
+      const batches = saved.batches.map((ref, index) => {
+        const batch = this.readBatch(saved.publisherId, ref.appId, ref.id);
+        if (batch.planId !== saved.id || batch.identity.appName !== saved.apps[index].appName || batch.tasks.length !== requests.length || batch.tasks.some((task, line) => JSON.stringify(taskSettings(batch, task)) !== JSON.stringify(requests[line]))) throw new Error("批次任务与已确认的计划不一致，已阻止执行");
+        return batch;
       });
-      this.cleanupWork.set(slot.id, work);
-    }
-    cleanupIdlePages() {
-      for (const slot of [...this.slots.values()].reverse()) {
-        if (!slot.busy && !slot.id.startsWith("single:") && (slot.tab || this.batch?.execution === "paged" && get("command:" + slot.id, { seq: 0 }).job)) {
-          this.scheduleCleanup(slot);
+      this.batches = batches;
+      this.plan = saved;
+      if (saved.phase !== "done") {
+        try {
+          await this.acquire(saved.publisherId);
+        } catch {
+          this.readOnly = true;
+          this.publish();
+          this.notice("此发布商的任务正在其他页面处理；本页只读显示记录。");
+          return;
         }
-      }
-    }
-    async switchToPaged() {
-      this.requireBatch();
-      await this.identify();
-      await this.acquire();
-      if (this.batch.phase !== "paused" || this.localBusy || [...this.slots.values()].some((slot) => !!slot.busy) || this.batch.tasks.some((task) => needsVerification(task) && !["success", "exists"].includes(task.status))) throw new Error("请先收齐并核验已有提交结果，再切换逐页创建；原任务不会重新创建。");
-      this.cleanupIdlePages();
-      await Promise.all(this.cleanupWork.values());
-      if (this.cleanupError) throw this.cleanupError;
-      this.batch.execution = "paged";
-      this.batch.concurrency = 1;
-      this.preflightSignature = "";
-      this.save();
-      this.notice("已改为并发；继续后批量打开创建页，再逐页创建、核验并关闭。");
-    }
-    async warmPool(target) {
-      const existing = new Set(this.slots.keys());
-      const ready = [...this.slots.values()].filter((slot) => !slot.busy && slot.probePassed && !slot.tab?.closed && slot.batchId === this.batch?.id && slot.identity && this.identity && sameIdentity(slot.identity, this.identity)).length;
-      try {
-        for (let index = ready; index < target; index++) {
-          this.notice(`正在预热执行页 ${index + 1}/${target}：检查跨页锁、通知及账号（不提交）…`);
-          await this.probe(true, false, `预热执行页 ${index + 1}/${target}`);
+        this.plan.controllerId = this.id;
+        this.plan.phase = "paused";
+        for (const batch of this.batches) if (batch.phase !== "done") {
+          batch.controllerId = this.id;
+          batch.phase = "paused";
+          this.recoverBatch(batch);
+          this.saveBatch(batch);
         }
-      } catch (error) {
-        for (const slot of [...this.slots.values()]) if (!existing.has(slot.id) && !slot.busy) await this.closeProbe(slot);
-        throw error;
+        const next = this.batches.findIndex((batch) => !batch.tasks.every(finished));
+        this.plan.cursor = next < 0 ? this.batches.length : next;
+        this.savePlan();
+        const apps = validateTargets(this.plan.apps);
+        this.catalog = { publisherId: saved.publisherId, apps, total: apps.length, complete: true };
+        this.panel.update({ catalog: this.catalog, restoreConfig: { apps, groups: saved.groups, ...saved.presetGroupId ? { presetGroupId: saved.presetGroupId } : {} } });
+        this.notice("已恢复原计划并暂停。已有提交或 ID 的任务先核验，点击继续才执行未提交的任务。");
       }
-    }
-    async preflight(config) {
-      if (this.batch?.phase === "paused") {
-        await this.identify();
-        await this.acquire();
-        const unresolved = this.batch.tasks.filter((t) => needsVerification(t) && !["success", "exists"].includes(t.status)).length;
-        if (!unresolved && this.batch.execution === "tabs") {
-          const pending2 = this.batch.tasks.filter((task) => task.status === "pending" && !task.assignmentId).length;
-          await this.warmPool(Math.min(this.batch.concurrency, pending2));
-        }
-        if (!unresolved && this.batch.execution === "paged") await this.warmPaged();
-        this.panel.update({ ready: false, checks: [
-          { label: "已重新核对批次原发布商和应用，主控锁有效", ok: true },
-          { label: "保留原清单、已知 ID、提交意图和执行归属；本次不提交", ok: true },
-          { label: unresolved ? `${unresolved} 条提交结果或配置待核验，请先点击“核验结果不确定项”` : "没有待核验的提交结果", ok: unresolved === 0 },
-          { label: this.batch.partnerBidding ? "按批次合作平台出价设置创建并核验，无需填写底价" : this.batch.mode === "manual" ? "底价按已确定的逐行金额与整批 USD 使用，无需单独确认" : "按批次已确定的底价模式创建，无需填写金额", ok: true }
-        ] });
-        this.notice("暂停批次检查完成。" + (unresolved ? "请先核验已有提交，核验通过后再继续。" : "点击继续执行尚未提交的任务，按批次底价模式保存并核验。"));
-        return;
-      }
-      if (this.batch && this.batch.phase !== "done" && this.batch.phase !== "draft") throw new Error("请先处理当前批次；不能覆盖未完成批次");
-      if (!config.rows.length || config.rows.some((r) => r.errors.length)) throw new Error("请先修正创建清单中的全部行级错误");
-      const requestedMode = config.partnerBidding ? "disabled" : config.mode ?? "manual";
-      this.preflightSignature = "";
-      this.panel.update({ ready: false });
-      this.cleanupIdlePages();
-      await Promise.all(this.cleanupWork.values());
-      if (this.cleanupError) throw this.cleanupError;
-      for (const [id, slot] of this.slots) if (!slot.busy && !slot.tab) this.removeSlot(id);
-      this.notice("预检：确认当前账号、主控锁和输入…");
-      await this.identify();
-      if (config.confirmedIdentity) this.checkConfirmedIdentity(config);
-      await this.acquire();
-      const active = get("active:" + this.identity.publisherId, void 0);
-      if (active && active.id !== this.batch?.id) {
-        const old = get("batch:" + this.identity.publisherId + ":" + active.appId + ":" + active.id, void 0);
-        if (old?.stopRequestedAt) this.archiveStopped(old);
-        else if (old && old.phase !== "done") throw new Error("此发布商还有未完成批次，请进入原应用恢复：" + active.appId);
-      }
-      let canaryEvidence;
-      const previous = this.batch;
-      if (config.execution === "tabs" && previous?.phase === "done" && sameIdentity(previous.identity, this.identity) && previous.format === config.format && previous.mode === requestedMode && (previous.partnerBidding ?? false) === (config.partnerBidding ?? false) && this.adapter.verifyById) {
-        const sample = previous.tasks.find((task) => task.status === "success" && task.actual?.verified === true && sameIdentity(task.actual, this.identity) && task.actual.format === config.format && task.actual.name === task.name && matchesRequestedConfiguration(task.actual, task.floor, previous.mode, previous.partnerBidding) && new RegExp(`^ca-app-${this.identity.publisherId}/\\d{10}$`).test(task.actual.unitId || ""));
-        if (sample) {
-          this.notice("预检：按 ID 只读复核历史成功样本，确认后让新清单直接并发…");
-          try {
-            const actual = await this.adapter.verifyById(this.identity, sample.actual.unitId, sample.name, config.format, sample.floor, previous.mode, previous.partnerBidding);
-            if (!actual.verified || !sameIdentity(actual, this.identity) || actual.unitId !== sample.actual.unitId || actual.name !== sample.name || actual.format !== config.format || !matchesRequestedConfiguration(actual, sample.floor, previous.mode, previous.partnerBidding)) throw new Error("历史样本配置已变化");
-            canaryEvidence = { sourceBatchId: previous.id, unitId: actual.unitId, verifiedAt: (/* @__PURE__ */ new Date()).toISOString() };
-          } catch {
-            await this.adapter.home(previous.identity);
-            await this.identify();
-            await this.acquire();
-            if (!sameIdentity(previous.identity, this.identity)) throw new Error("历史样本检查期间账号或应用发生变化，已停止");
-            this.notice("历史样本不可用，本批先核验首条再扩展并发。");
-          }
-        }
-      }
-      const batch = createBatch(config.rows, this.identity, config.format, config.concurrency, config.execution, location.href, this.id, requestedMode, config.partnerBidding ?? false);
-      if (canaryEvidence) {
-        batch.canaryPassed = true;
-        batch.canaryEvidence = canaryEvidence;
-      }
-      this.batch = batch;
-      for (const task of batch.tasks) {
-        transition(task, "pending", "AdMob 允许重名；预检不查询同名，创建后立即记录新广告位 ID");
-      }
-      this.save();
+      this.publish();
       this.refreshHistory();
-      if (config.execution === "tabs") {
-        await this.warmPool(batch.concurrency);
-      } else if (config.execution === "paged") await this.warmPaged();
-      this.preflightSignature = this.signature(config);
-      const pending = batch.tasks.filter((t) => t.status === "pending").length;
-      const blocked = batch.tasks.filter((t) => ["uncertain", "conflict"].includes(t.status)).length;
-      this.panel.update({ ready: pending > 0, checks: [{ label: "已固定发布商及应用", ok: true }, { label: "创建清单有效", ok: true }, { label: "AdMob 允许重名；检查不查询同名、不阻止创建", ok: true }, { label: blocked ? `${blocked} 行冲突/待核验，不会提交` : "无冲突或待核验项", ok: blocked === 0 }, { label: batch.partnerBidding ? "按合作平台出价设置创建，保存后核验此设置" : batch.mode === "manual" ? "底价按已确定的逐行金额与整批 USD 使用，执行时自动填写和读回" : "按所选底价模式创建，保存后核验模式", ok: true }, { label: canaryEvidence ? "历史成功样本已按 ID 复核，新清单可直接并发；每行仍独立保存后核验" : batch.execution === "tabs" ? "先并行准备表单，首条核验通过后放行其他提交" : "按行创建并核验", ok: true }, { label: batch.execution === "tabs" ? `${batch.concurrency} 个执行页已完成前台启动，跨页互斥、通知及账号检查均通过` : batch.execution === "paged" ? `${pending} 个任务页已预开并通过检查；逐页切到前台，核验并确认关闭后进入下一页` : "单页执行；已取得账号主控锁", ok: true }] });
-      this.notice("执行条件检查通过。待创建 " + pending + " 条；AdMob 允许重名，每行创建后立即记录新 ID，并核验保存后的" + (batch.partnerBidding ? "合作平台出价设置。" : "底价模式及配置。"));
     }
-    async checkCrossPage(checkFocus = false) {
-      if (this.batch && ["running", "stopping"].includes(this.batch.phase) || [...this.slots.values()].some((slot) => !!slot.busy)) throw new Error("当前批次仍在执行或收集结果，暂不进行独立跨页检查；不会中断已有任务。");
-      const hadLock = !!this.lockRelease;
-      this.notice("跨页检查 1/3：正在识别当前账号和应用（不创建广告位）…");
-      try {
-        const identity = await this.adapter.identify();
-        if (this.batch && this.batch.phase !== "done" && !sameIdentity(identity, this.batch.identity)) throw new Error("当前应用与未结束批次不一致；请回到原应用后检查，原批次保持不变。");
-        this.identity = identity;
-        this.panel.update({ identity, identityError: "" });
-        this.notice("跨页检查 1/3：正在检查主控锁和 GM 存取…");
-        await this.acquire();
-        if (checkFocus) {
-          const probes = await this.openCreatePages(identity, [void 0, void 0]);
-          try {
-            for (const slot of probes) await this.activatePagedSlot(slot);
-          } finally {
-            const closed = [];
-            for (const slot of probes.reverse()) closed.push(await this.closeProbe(slot));
-            if (closed.includes(false)) throw new Error("部分诊断执行页尚未确认关闭");
-          }
-          this.notice("跨页检查通过：已批量打开两个创建页，均完成前台核对和关闭。");
-        } else await this.probe(true, true, "跨页检查");
-      } catch (error) {
-        this.notice("跨页检查失败：" + error.message);
-        throw error;
-      } finally {
-        if (!hadLock && this.lockRelease) {
-          this.lockRelease();
-          this.lockRelease = void 0;
-          this.lockedPublisher = "";
+    recoverBatch(batch) {
+      for (const task of batch.tasks) {
+        if (finished(task)) continue;
+        const journal = task.assignmentId ? get("journal:" + task.assignmentId, void 0) : void 0;
+        const command = task.workerId ? get("command:" + task.workerId, void 0) : void 0;
+        const owned = journal?.assignmentId === task.assignmentId && journal?.taskId === task.id && journal?.batchId === batch.id;
+        if (owned && journal?.report && reportBelongs(journal.report, task, task.workerId ?? "")) {
+          if (journal.report.actual?.unitId && !task.actual?.unitId) task.actual = { ...journal.report.actual, verified: false };
+          if (journal.state === "done" && ["result", "error"].includes(journal.report.type)) this.applyTerminal(batch, task, journal.report);
         }
-      }
-    }
-    async closeProbe(slot) {
-      if (slot.busy) return false;
-      let mayClean = false;
-      try {
-        const command = get("command:" + slot.id, { seq: 0 });
-        if (command.job) return false;
-        set("command:" + slot.id, { seq: command.seq + 1, close: true });
-        const disconnected = slot.lastReport ? await waitFor(() => get("report:" + slot.id, void 0)?.type === "closed" ? true : void 0, 1500, "report:" + slot.id).catch(() => false) : false;
-        if (slot.tab) {
-          await this.closeKnownTab(slot);
-          mayClean = true;
-          return true;
+        if (finished(task)) continue;
+        if (task.intentAt || owned && journal?.state === "intent" || command?.grant) {
+          if (!task.intentAt) task.intentAt = (/* @__PURE__ */ new Date()).toISOString();
+          this.markUncertain(task, task.actual?.unitId ? "created-unverified" : "uncertain", "检测到原提交记录，先按原 ID 核验，禁止重新创建");
+        } else if (task.actual?.unitId) this.markUncertain(task, "created-unverified", "已取得原 ID，保存配置待核验");
+        else if (task.assignmentId && !["failed", "stopped", "conflict"].includes(task.status)) {
+          if (owned && journal?.state === "filling" && !command?.grant && task.workerId?.startsWith("single:")) transition(task, "failed", "原单页已结束，匹配填表记录无提交意图、许可或结果，可手动重试");
+          else this.markUncertain(task, "uncertain", "原分配证据尚未完整，保留原记录等待核验");
         }
-        mayClean = disconnected;
-        return disconnected;
-      } catch {
-        try {
-          if (slot.tab) {
-            await this.closeKnownTab(slot);
-            mayClean = true;
-            return true;
-          }
-        } catch {
-        }
-        if (slot.tab && !slot.tab.closed) {
-          this.cleanupError = new Error("执行页未确认关闭，保留其归属并停止后续开页");
-          if (!this.slots.has(slot.id)) this.addSlot(slot);
-        }
-        return false;
-      } finally {
-        if (mayClean) {
-          try {
-            this.removeSlot(slot.id);
-          } catch {
-            this.slots.delete(slot.id);
-          }
-          for (const key of ["command:", "report:"]) try {
-            GM_deleteValue("abc:v1:" + key + slot.id);
-          } catch {
-          }
-        }
-      }
-    }
-    async probe(forceNew = false, diagnostic = false, label = "执行页连接", taskId) {
-      if (!this.identity) throw new Error("未识别账号");
-      const reusable = [...this.slots.values()].find((s) => !s.busy && s.probePassed && !s.tab?.closed && s.identity && sameIdentity(s.identity, this.identity) && s.batchId === this.batch?.id);
-      if (reusable && !forceNew && !diagnostic) return reusable;
-      if (this.probing) throw new Error("执行页连接检查仍在进行，请等待本次结果。");
-      this.probing = true;
-      const identity = structuredClone(this.identity);
-      const nonce = uuid(), lockName = "admob-batch-probe:" + nonce;
-      let release = () => {
-      }, started = false, passed = false, stage = "启动";
-      const slot = { id: uuid(), since: Date.now(), identity, batchId: diagnostic ? void 0 : this.batch?.id, taskId };
-      try {
-        release = await holdLock(lockName);
-        if (!diagnostic) this.addSlot(slot);
-        const url = this.workerUrl(identity, slot.id, "list");
-        started = true;
-        set("command:" + slot.id, { seq: 1, probe: { nonce, lockName, identify: false } });
-        const startupTimeout = 25e3;
-        this.panel.update({ workerUrl: diagnostic ? url : "" });
-        let automatic = true;
-        this.notice(diagnostic ? `${label} 2/3：已请求前台打开执行页，等待启动回应。也可点击“打开执行页”手动连接（不提交）…` : `${label} 2/3：正在前台打开执行页并自动检查。保持所选并行模式；当前不提交广告位。`);
-        try {
-          if (typeof document !== "undefined" && document.getElementById("abc-panel-host")?.hasAttribute("data-manual-tabs")) automatic = false;
-          else slot.tab = GM_openInTab(url, { active: true, insert: true, setParent: true });
-        } catch {
-          automatic = false;
-        }
-        if (!automatic) {
-          if (!diagnostic) throw new WorkerCapabilityUnavailable("并行启动失败：当前环境未能自动打开执行页，已保留并行配置且未提交。可选择串行模式后重新确认。");
-          this.notice(`${label} 2/3：自动打开不可用，请点击“打开执行页”；连接后继续检查，25 秒内等待手动连接，不提交广告位。`);
-        }
-        const openedAt = Date.now();
-        let remaining = -1;
-        const first = await waitFor(() => {
-          const r = get("report:" + slot.id, void 0);
-          if (r?.workerId === slot.id && r.type === "hello" && r.probe?.nonce === nonce) return r;
-          const elapsed = Date.now() - openedAt, seconds = Math.max(0, Math.ceil((startupTimeout - elapsed) / 1e3));
-          if (elapsed >= 3e3 && seconds !== remaining) {
-            remaining = seconds;
-            this.notice(diagnostic ? `${label} 2/3：${automatic ? "自动打开尚未收到执行页回应" : "等待手动打开执行页"}。请点击“打开执行页”，保持新页加载；还可等待 ${seconds} 秒。当前未提交广告位。` : `${label} 2/3：前台执行页尚未回应，还可等待 ${seconds} 秒；未派发创建任务，保持并行配置。`);
-          }
-          return void 0;
-        }, startupTimeout, "report:" + slot.id);
-        slot.lastReport = first.id;
-        if (first.probe?.error) throw /超时|timeout/i.test(first.probe.error) ? new WorkerCapabilityUnavailable("执行页账号识别超时：" + first.probe.error) : new Error("执行页已连接，但账号识别失败：" + first.probe.error);
-        stage = "通知及身份";
-        this.notice(`${label} 3/3：执行页已回应，正在检查跨页锁、GM 通知和同一账号/应用（不提交）…`);
-        const challenge = uuid();
-        set("command:" + slot.id, { seq: 2, probe: { nonce: challenge, lockName, identify: true } });
-        const report = await this.waitForProbe(slot, challenge);
-        if (report.probe?.identity && !sameIdentity(report.probe.identity, identity) || !this.identity || !sameIdentity(this.identity, identity)) throw new Error("执行页账号或应用检查失败：与本次主控身份不一致，未派发任何新任务。");
-        if (report.probe?.error) throw /超时|timeout/i.test(report.probe.error) ? new WorkerCapabilityUnavailable("执行页账号识别超时：" + report.probe.error) : new Error("执行页账号识别失败：" + report.probe.error);
-        if (!report.probe?.locked) throw new WorkerCapabilityUnavailable("跨页锁能力检查未通过");
-        if (!report.probe.notifications) throw new WorkerCapabilityUnavailable("GM 通知能力检查未通过");
-        if (!report.probe.identity) throw new WorkerCapabilityUnavailable("执行页未完成账号身份读取");
-        slot.probePassed = true;
-        slot.lastReport = report.id;
-        passed = true;
-        this.notice(diagnostic ? "跨页检查通过：执行页连接、跨页锁、GM 通知和账号均正常；未创建广告位，正在清理诊断页。" : `${label}通过：连接、跨页锁、GM 通知和账号均正常；尚未提交广告位。`);
-        return slot;
-      } catch (error) {
-        const message = error.message;
-        const timedOut = message.includes("跨页通信等待超时");
-        const detail = timedOut ? stage === "启动" ? diagnostic ? "执行页启动超时：25 秒内未收到新页回应。自动开页未建立连接；可重新检查并在等待期间点击“打开执行页”，或改为单页模式。" : "并行启动超时：前台开页后 25 秒内未收到执行页回应；已保留并行配置，未提交广告位。可选择串行模式后重新确认。" : "通知及账号检查超时：执行页已启动，但 25 秒内未完成 GM 通知和身份回读" : message;
-        this.notice(`${label}失败：${detail}`);
-        throw timedOut || error instanceof WorkerCapabilityUnavailable ? new WorkerCapabilityUnavailable(detail) : new Error(detail);
-      } finally {
-        let disconnected = false;
-        try {
-          if (started && (diagnostic || !passed)) disconnected = await this.closeProbe(slot);
-          else if (!passed) this.removeSlot(slot.id);
-        } finally {
-          this.probing = false;
-          try {
-            release();
-          } finally {
-            this.panel.update({ workerUrl: "" });
-          }
-        }
-        if (diagnostic && passed) this.notice("跨页检查通过：执行页连接、跨页锁、GM 通知和账号均正常；未创建广告位。" + (disconnected ? "诊断连接已释放。" : "已请求关闭诊断页；如页面仍打开，可手动关闭。"));
+        if (task.workerId && command) set("command:" + task.workerId, { ...command, seq: command.seq + 1, grant: void 0, blocked: "原计划已恢复，旧分配禁止再次提交" });
       }
     }
     async start(config) {
-      const requestedAt = (/* @__PURE__ */ new Date()).toISOString();
-      if (this.batch && !["draft", "done"].includes(this.batch.phase)) throw new Error("当前批次尚未结束，请使用暂停、继续或停止");
-      this.checkConfirmedIdentity(config);
-      if (!this.batch || this.batch.phase !== "draft" || this.preflightSignature !== this.signature(config)) await this.preflight(config);
-      this.requireBatch();
-      await this.identify();
-      this.checkConfirmedIdentity(config);
-      await this.acquire();
-      if (this.batch.phase !== "draft" || this.preflightSignature !== this.signature(config)) throw new Error("输入或账号已变化，请检查清单后重新点击开始创建");
-      this.batch.startedAt = requestedAt;
-      delete this.batch.completedAt;
-      this.batch.confirmedAt = (/* @__PURE__ */ new Date()).toISOString();
-      this.batch.phase = "running";
-      set("active:" + this.batch.identity.publisherId, { appId: this.batch.identity.appId, id: this.batch.id });
-      this.save();
-      this.refreshHistory();
-      this.notice(this.batch.execution === "paged" ? "并发批次已开始。创建页已批量打开，插件将逐页核对、创建、核验并关闭。" : this.batch.execution === "single" ? "批次已开始，在当前页逐条创建并核验。" : this.batch.canaryEvidence ? "并行批次已开始。历史成功样本已重新核验，各页准备和核验并发，提交按账号间隔执行。" : "并行批次已开始。各执行页同时准备表单，首条保存后核验通过后自动放行其他提交。");
-    }
-    async pause(reason) {
-      if (this.batch?.phase === "draft") {
-        this.preflightSignature = "";
-        this.panel.update({ ready: false });
-      }
-      if (this.batch?.phase === "running") {
-        this.batch.phase = "paused";
-        this.save();
-      }
-      this.notice(reason + "。停止派发，已提交任务继续收集结果。");
-    }
-    async stop() {
-      this.requireBatch();
-      const batch = this.batch;
-      batch.stopRequestedAt ??= (/* @__PURE__ */ new Date()).toISOString();
-      batch.phase = "stopping";
-      this.preflightSignature = "";
-      this.panel.update({ ready: false });
-      this.save();
-      this.archiveStopped(batch);
-      this.notice("批次已停止并归档，可填写新清单。未决结果、已知 ID 和原执行页保留，可在历史中只读核验。");
-    }
-    async resume() {
-      this.requireBatch();
-      await this.identify();
-      await this.acquire();
-      if (this.batch.stopRequestedAt) throw new Error("批次已停止；先核验已提交结果，或明确点击重试尚未提交的失败项");
-      if (!this.batch.confirmedAt) throw new Error("草稿尚未确认开始；检查清单后点击开始创建");
-      if (!sameIdentity(this.identity, this.batch.identity)) throw new Error("请回到批次原发布商与原应用");
-      if (this.batch.phase === "stopping") throw new Error("批次已停止；仅可核验已有提交或重试明确失败项");
-      if (this.batch.phase !== "paused") throw new Error("只有已暂停且已确认的批次可以继续");
-      const unresolved = this.batch.tasks.filter((t) => needsVerification(t) && !["success", "exists"].includes(t.status));
-      if (unresolved.length) throw new Error(`还有 ${unresolved.length} 条提交结果或配置待核验；请先点击“核验结果不确定项”，核验通过后再继续`);
-      await Promise.all(this.cleanupWork.values());
-      if (this.cleanupError) {
-        this.cleanupError = void 0;
-        this.cleanupIdlePages();
-        await Promise.all(this.cleanupWork.values());
-        if (this.cleanupError) throw this.cleanupError;
-      }
-      if (this.batch.execution === "paged") await this.warmPaged();
-      this.batch.phase = "running";
-      this.errors = 0;
-      this.save();
-      this.notice("批次已继续。执行尚未提交的任务，按批次底价模式保存并核验，页面明确冲突时会报告。");
-    }
-    async retry() {
-      this.requireBatch();
-      if (this.batch.stopRequestedAt) throw new Error("已停止批次仅可在历史中核验或导出；请填写新清单创建新批次");
-      if (this.batch.phase === "running") throw new Error("请先暂停后重试明确失败项");
-      if ([...this.slots.values()].some((slot) => slot.busy)) throw new Error("旧执行页尚未收齐结果，请先保留原页并完成收集或核验");
-      let count = 0;
-      for (const t of this.batch.tasks) if (mayRetry(t)) {
-        t.assignmentId = void 0;
-        t.workerId = void 0;
-        transition(t, "pending", "用户重试：尚无提交意图");
-        count++;
-      }
-      if (count > 0) {
-        delete this.batch.stopRequestedAt;
-        delete this.batch.completedAt;
-        this.batch.phase = "paused";
-      }
-      this.save();
-      this.notice("已准备 " + count + " 条安全重试项（最多三次，按尝试次数退避）；" + (count > 0 ? "点击继续后执行。" : "保持原批次状态。"));
-    }
-    async recordObservedId(taskId, unitId) {
-      this.requireBatch();
-      if (this.batch.phase !== "paused") throw new Error("请先暂停批次，再录入已观察到的广告位 ID");
-      const task = this.batch.tasks.find((task2) => task2.id === taskId);
-      if (!task || !task.intentAt || !needsVerification(task) || !["uncertain", "created-unverified", "submitting", "verifying"].includes(task.status)) throw new Error("只有已有提交意图且结果待核验的任务可录入已观察 ID");
-      const observed = unitId.trim();
-      if (!/^ca-app-pub-\d{16}\/\d{10}$/.test(observed) || !observed.startsWith(`ca-app-${this.batch.identity.publisherId}/`)) throw new Error("广告位 ID 格式无效或与批次发布商不匹配");
-      if (task.actual?.unitId && task.actual.unitId !== observed) throw new Error("已知广告位 ID 与录入值不同；保留原 ID，禁止覆盖");
-      task.actual = { ...task.actual, unitId: observed, publisherId: this.batch.identity.publisherId, appId: this.batch.identity.appId, verified: false };
-      transition(task, "created-unverified", "已记录用户观察到的广告位 ID；保存后配置待核验");
-      this.save();
-      await this.verify();
-    }
-    async stoppedHistory(id) {
-      if (this.localBusy || this.batch && ["running", "stopping"].includes(this.batch.phase)) throw new Error("当前批次仍在执行，请暂停并收齐结果后再核验历史");
-      await this.identify();
-      await this.acquire();
-      const stored = this.readHistory(id);
-      if (stored.phase !== "done" || !stored.stopRequestedAt) throw new Error("仅可只读恢复已停止的历史批次");
-      const batch = this.batch?.id === id ? this.batch : this.archives.get(id)?.batch || stored;
-      if (!this.archives.has(id)) {
-        const archive = { batch, slots: /* @__PURE__ */ new Map() };
-        this.archives.set(id, archive);
-        for (const task of batch.tasks) if (task.workerId && task.assignmentId) {
-          const slot = { id: task.workerId, busy: task.assignmentId, since: Date.now(), batchId: id, taskId: task.id };
-          archive.slots.set(slot.id, slot);
-          slot.removeReportListener = listen("report:" + slot.id, () => this.collectArchives());
-        }
-      }
-      this.collectArchives();
-      await Promise.all(this.archiveWork.values());
-      return batch;
-    }
-    async recordHistoryObservedId(id, taskId, unitId) {
-      const batch = await this.stoppedHistory(id), task = batch.tasks.find((task2) => task2.id === taskId), observed = unitId.trim();
-      if (!task || !task.intentAt || !needsVerification(task) || ["success", "exists"].includes(task.status)) throw new Error("只有已有提交意图且结果待核验的历史任务可录入 ID");
-      if (!/^ca-app-pub-\d{16}\/\d{10}$/.test(observed) || !observed.startsWith(`ca-app-${batch.identity.publisherId}/`)) throw new Error("广告位 ID 格式无效或与历史批次发布商不匹配");
-      if (task.actual?.unitId && task.actual.unitId !== observed) throw new Error("已知广告位 ID 与录入值不同；保留原 ID，禁止覆盖");
-      task.actual = { ...task.actual, unitId: observed, publisherId: batch.identity.publisherId, appId: batch.identity.appId, verified: false };
-      transition(task, "created-unverified", "已记录历史任务观察到的广告位 ID，等待只读核验");
-      this.saveArchive(batch);
-      await this.verifyStoppedHistory(batch);
-    }
-    async verifyHistory(id) {
-      await this.verifyStoppedHistory(await this.stoppedHistory(id));
-    }
-    async verifyStoppedHistory(batch) {
-      if (this.localBusy) throw new Error("当前页面仍在收集执行结果，请稍后核验历史");
-      this.localBusy = true;
+      this.requireEditable();
+      if (!this.catalog) throw new Error("请先识别应用");
+      if (config.groups.length > 1 && !config.presetGroupId) throw new Error("多个预设必须先保存为预设组再执行");
+      const built = createSerialPlan(config, this.id, location.href);
+      if (built.plan.publisherId !== this.catalog.publisherId || config.apps.some((app) => !this.catalog.apps.some((known) => known.appId === app.appId && known.appName === app.appName && known.publisherId === app.publisherId))) throw new Error("预览中的应用不在当前已识别列表，请重新识别");
+      await this.acquire(built.plan.publisherId);
       try {
-        for (const task of batch.tasks.filter((task2) => needsVerification(task2) && !["success", "exists"].includes(task2.status))) {
-          const knownId2 = task.actual?.unitId;
-          if (!knownId2) {
-            this.saveArchive(batch);
-            continue;
+        if (config.presetGroupId) await catalogMutation(() => {
+          const source = resolvePresetGroup(config.presetGroupId);
+          if (JSON.stringify(source.groups) !== JSON.stringify(normalizeGroups(config.groups))) throw new Error("预设组内容已更新，请重新载入并确认预览");
+          built.plan.presetGroupName = source.definition.name;
+          for (const batch of built.batches) {
+            batch.presetGroupId = source.definition.id;
+            batch.presetGroupName = source.definition.name;
           }
-          if (!new RegExp(`^ca-app-${batch.identity.publisherId}/\\d{10}$`).test(knownId2)) continue;
-          if (!this.adapter.verifyById) {
-            task.reason = "历史任务需要按已知 ID 核验，当前页面暂不支持；原记录保留";
-            this.saveArchive(batch);
-            continue;
-          }
-          transition(task, "verifying", "只读核验已停止历史批次的真实 ID");
-          try {
-            const actual = await this.adapter.verifyById(batch.identity, knownId2, task.name, batch.format, task.floor, batch.mode, batch.partnerBidding);
-            if (["success", "exists"].includes(task.status)) continue;
-            if (actual.unitId !== knownId2) {
-              transition(task, "created-unverified", "详情返回不同 ID，保留历史原 ID，禁止重新创建");
-            } else {
-              task.actual = actual;
-              const verified = actual.verified && sameIdentity(actual, batch.identity) && actual.format === batch.format && matchesRequestedConfiguration(actual, task.floor, batch.mode, batch.partnerBidding);
-              transition(task, verified ? "success" : "created-unverified", verified ? "历史批次已按真实 ID 核验保存配置" : "历史真实 ID 配置尚未完整核验");
-            }
-          } catch (error) {
-            if (!["success", "exists"].includes(task.status)) transition(task, "created-unverified", "历史只读核验失败：" + error.message + "；保留原 ID，禁止重新创建");
-          }
-          this.saveArchive(batch);
-        }
-        await this.adapter.home(batch.identity);
-        await this.identify();
-        this.notice("历史只读核验结束；已停止批次保持归档，原未决结果及 ID 保留，不会恢复创建。");
-      } finally {
-        this.localBusy = false;
-        this.saveArchive(batch);
-      }
-    }
-    async verify() {
-      this.requireBatch();
-      await this.identify();
-      await this.acquire();
-      if (this.batch.phase === "running") await this.pause("核验不确定结果");
-      const tasks = this.batch.tasks.filter((t) => needsVerification(t) && !["success", "exists"].includes(t.status));
-      if (!tasks.length) {
-        this.notice("没有待核验的提交");
-        return;
-      }
-      if (this.localBusy) throw new Error("单页执行仍在收集结果，请稍后核验");
-      this.localBusy = true;
-      try {
-        for (const task of tasks) {
-          if (task.status !== "verifying") transition(task, "verifying", "只读核验平台真实结果");
-          try {
-            const knownId2 = task.actual?.unitId;
-            if (knownId2 && this.adapter.verifyById) {
-              const actual = await this.adapter.verifyById(this.batch.identity, knownId2, task.name, this.batch.format, task.floor, this.batch.mode, this.batch.partnerBidding);
-              if (actual.unitId !== knownId2) {
-                transition(task, "created-unverified", "保存详情返回的 ID 与已知 ID 不一致；保留原 ID，禁止重新创建");
-                this.save();
-                continue;
-              }
-              task.actual = actual;
-              if (actual.verified && sameIdentity(actual, this.batch.identity) && actual.format === this.batch.format && matchesRequestedConfiguration(actual, task.floor, this.batch.mode, this.batch.partnerBidding)) {
-                transition(task, "success", "已按已知 ID 核验保存配置");
-                this.batch.canaryPassed = true;
-                if (task.workerId) {
-                  const slot = this.slots.get(task.workerId);
-                  if (slot) {
-                    const command = get("command:" + slot.id, { seq: 0 });
-                    set("command:" + slot.id, { seq: command.seq + 1, blocked: "此任务已由主控完成只读核验，原创建分配已撤销" });
-                    slot.busy = void 0;
-                    slot.probePassed = false;
-                  }
-                }
-              } else transition(task, "created-unverified", "已取得 ID，保存后配置未完整核验");
-              this.save();
-              continue;
-            }
-            if (!knownId2) {
-              transition(task, "uncertain", "缺少本次创建的广告位 ID，请保留原执行页或录入成功说明中的 ID 后核验");
-              this.save();
-              continue;
-            }
-            if (this.batch.partnerBidding === true) {
-              transition(task, "created-unverified", "无法按 ID 核验合作平台出价设置，保留已知 ID");
-              this.save();
-              continue;
-            }
-            const lookup = await this.adapter.lookup(this.batch.identity, task.name);
-            const c = classifyLookup(lookup, this.batch.identity, this.batch.format, task.name, task.floor, this.batch.mode);
-            if (c.status === "exists") {
-              const prior = task.actual?.unitId;
-              if (prior && c.actual?.unitId !== prior) {
-                transition(task, "created-unverified", "同名条目 ID 与已取得 ID 不符，保留原记录等待人工核验");
-                this.save();
-                continue;
-              }
-              task.actual = c.actual;
-              transition(task, prior ? "success" : "exists", prior ? "已按已知 ID 核验保存配置" : "发现同名同配置广告位；无法判定是否本批创建，记录为已存在");
-              if (prior) this.batch.canaryPassed = true;
-              if (task.workerId) {
-                const slot = this.slots.get(task.workerId);
-                if (slot) {
-                  const command = get("command:" + slot.id, { seq: 0 });
-                  set("command:" + slot.id, { seq: command.seq + 1, blocked: "此任务已由主控完成只读核验，原创建分配已撤销" });
-                  slot.busy = void 0;
-                  slot.probePassed = false;
-                }
-              }
-            } else {
-              task.reason = c.status === "pending" ? "当前列表尚未出现记录，不能证明创建失败；禁止自动重建" : c.reason;
-              transition(task, task.actual?.unitId ? "created-unverified" : "uncertain", task.reason);
-            }
-            this.save();
-          } catch (error) {
-            if (task.status === "verifying") transition(task, task.actual?.unitId ? "created-unverified" : "uncertain", "只读核验失败：" + error.message + "；禁止自动重新创建");
-            this.save();
-            if (error.fatal) break;
-          }
-        }
-        await this.adapter.home(this.batch.identity);
-        await this.identify();
-        const remaining = this.batch.tasks.filter((t) => needsVerification(t) && !["success", "exists"].includes(t.status)).length;
-        this.notice(remaining ? `只读核验结束，仍有 ${remaining} 条结果或配置待核验；保留已知 ID，禁止重新创建。` : "只读核验通过。批次保持暂停，点击继续才会执行尚未提交的任务。");
-      } finally {
-        this.localBusy = false;
-        this.save();
-      }
-    }
-    async dispatch(slot, task) {
-      const batch = this.batch;
-      if (!batch.tasks.includes(task)) throw new Error("任务不属于当前批次，禁止派发。");
-      if (task.status !== "pending" || task.assignmentId || task.intentAt || task.actual?.unitId) throw new Error("任务已有归属、提交意图或真实 ID，禁止派发新的创建任务。");
-      task.workerId = slot.id;
-      task.assignmentId = uuid();
-      task.attempts++;
-      slot.busy = task.assignmentId;
-      slot.since = Date.now();
-      const job = { batch: { id: batch.id, identity: structuredClone(batch.identity), format: batch.format, mode: batch.mode, partnerBidding: batch.partnerBidding, controllerId: batch.controllerId, phase: batch.phase }, task: structuredClone(task), assignmentId: task.assignmentId, workerId: slot.id, kind: "create", parallelPreparation: batch.execution === "tabs" && batch.concurrency > 1, requireForeground: batch.execution === "paged" };
-      this.save();
-      const priorCommand = get("command:" + slot.id, { seq: 0 });
-      set("command:" + slot.id, { seq: priorCommand.seq + 1, job, ack: priorCommand.ack });
-      if (batch.execution === "single") {
-        this.localBusy = true;
-        void performJob(job, this.adapter, async (data) => {
-          await this.handle(slot, { ...data, id: uuid(), at: Date.now(), workerId: slot.id });
-        }, (beforeClick) => {
-          if (this.batch?.phase !== "running") throw new Error("任务已暂停或停止，在提交前安全停下");
-          const control = get(this.key(batch), void 0);
-          const command = get("command:" + slot.id, { seq: 0 });
-          if (!control || control.controllerId !== job.batch.controllerId || command.job?.assignmentId !== job.assignmentId) throw new Error("任务归属已变更，停止当前执行");
-          if (control.phase !== "running") throw new Error("任务已暂停或停止，在提交前安全停下");
-          if (command.blocked) throw new Error(command.blocked);
-          if ((beforeClick || task.intentAt) && (!command.grant || command.grant.assignmentId !== job.assignmentId || command.grant.expires <= Date.now())) throw new Error("提交许可已过期，未点击创建");
-        }).catch((e) => this.pause("单页通信或存储异常：" + e.message)).finally(() => {
-          this.localBusy = false;
         });
-      }
-    }
-    intentContext(batch, task, slot, r) {
-      if (this.batch !== batch || !batch.tasks.includes(task) || !reportBelongs(r, task, slot.id)) return void 0;
-      const persisted = get(this.key(batch), void 0), command = get("command:" + slot.id, { seq: 0 });
-      const saved = persisted?.tasks.find((row) => row.id === task.id && row.assignmentId === r.assignmentId && row.workerId === slot.id);
-      if (!persisted || !saved || persisted.controllerId !== this.id || batch.controllerId !== this.id || command.job?.batch.id !== batch.id || command.job.batch.controllerId !== this.id || command.job.assignmentId !== r.assignmentId || command.job.workerId !== slot.id || command.job.task.id !== task.id) return void 0;
-      return { command, persisted, task: saved };
-    }
-    supersededIntent(slot, task, r) {
-      const journal = get("journal:" + r.assignmentId, void 0);
-      if (journal?.state === "done" && journal.report && reportBelongs(journal.report, task, slot.id) && ["result", "error"].includes(journal.report.type)) return true;
-      const current = get("report:" + slot.id, void 0);
-      return !!current && current.id !== r.id && reportBelongs(current, task, slot.id) && current.at >= r.at;
-    }
-    async handleIntent(batch, task, slot, r) {
-      let unlock;
-      const previous = this.grantTail;
-      this.grantTail = new Promise((resolve) => {
-        unlock = resolve;
-      });
-      await previous;
-      try {
-        const reason = () => {
-          const context2 = this.intentContext(batch, task, slot, r);
-          if (!context2) return "任务归属已变化";
-          if (this.supersededIntent(slot, task, r)) return "执行页已报告后续结果";
-          if (!Number.isFinite(r.at) || r.at > Date.now() + 1e3 || Date.now() - r.at > 1e4) return "提交意图已过期，拒绝迟到的提交许可";
-          if (Date.now() - slot.since > 12e4 || !["pending", "filling"].includes(task.status) || !["pending", "filling"].includes(context2.task.status)) return "执行分配已超时或不再等待提交";
-          if (batch.phase !== "running" || context2.persisted.phase !== "running") return "批次已暂停或停止，主控拒绝提交许可";
-          if (task.intentAt || context2.task.intentAt || task.actual?.unitId || context2.task.actual?.unitId || context2.command.grant) return "本分配已有提交意图、许可或真实 ID，禁止重复许可";
-          if (!canSubmitPrepared(context2.persisted, context2.task)) return "首条保存后核验尚未通过，当前任务没有提交许可";
-          return "";
-        };
-        let blocked = reason();
-        if (!blocked) {
-          const last = Math.max(this.lastSubmit, get("lastSubmit:" + batch.identity.publisherId, 0));
-          const delay = Math.max(0, 2500 - (Date.now() - last));
-          if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
-          blocked = reason();
-        }
-        if (!blocked) {
-          try {
-            const current = await this.adapter.identify();
-            blocked = reason();
-            if (!blocked && !sameIdentity(current, batch.identity)) {
-              await this.pause("主控账号或应用发生变化");
-              blocked = "主控账号或应用发生变化，拒绝提交许可";
-            }
-          } catch (error) {
-            blocked = reason() || "主控无法确认当前账号：" + error.message;
-            if (this.batch === batch) {
-              await this.pause(blocked);
-            }
-          }
-        }
-        const context = this.intentContext(batch, task, slot, r);
-        if (!context || this.supersededIntent(slot, task, r)) {
-          this.handledReports.add(r.id);
-          return;
-        }
-        const command = context.command;
-        if (command.ack === r.id) {
-          this.handledReports.add(r.id);
-          slot.lastReport = r.id;
-          return;
-        }
-        blocked = blocked || reason();
-        if (blocked) command.blocked = blocked;
-        else {
-          task.intentAt = (/* @__PURE__ */ new Date()).toISOString();
-          transition(task, "submitting", "提交意图已持久化");
-          this.save();
-          command.blocked = void 0;
-          command.grant = { assignmentId: task.assignmentId, expires: Date.now() + 1e4 };
-          this.lastSubmit = Date.now();
-          set("lastSubmit:" + batch.identity.publisherId, this.lastSubmit);
-          slot.since = Date.now();
-        }
-        command.ack = r.id;
-        command.seq++;
-        set("command:" + slot.id, command);
-        slot.lastReport = r.id;
-        this.handledReports.add(r.id);
+        this.assertActiveAvailable(built.plan.publisherId);
+        for (const batch of built.batches) set(batchKey(batch), batch);
+        this.plan = built.plan;
+        this.batches = built.batches;
+        this.savePlan();
+        set("latest-plan:" + this.plan.publisherId, this.plan.id);
+        this.plan.phase = "running";
+        this.savePlan();
+        this.setActive();
+        this.refreshHistory();
+        this.notice("计划已开始：按应用顺序逐条创建并核验。");
+        void this.pump();
       } finally {
-        unlock();
+        this.releaseWhenIdle();
       }
     }
-    provenUnsubmitted(slot, task, r, command) {
-      if (!this.batch || task.intentAt || task.actual?.unitId || r.actual?.unitId || command.grant) return false;
-      const context = this.intentContext(this.batch, task, slot, r);
-      const journal = get("journal:" + r.assignmentId, void 0);
-      return !!context && !context.task.intentAt && !context.task.actual?.unitId && journal?.state === "done" && journal.batchId === this.batch.id && journal.taskId === task.id && journal.assignmentId === r.assignmentId && journal.report?.id === r.id && journal.report.type === "error" && reportBelongs(journal.report, task, slot.id) && !journal.report.actual?.unitId;
+    setActive() {
+      if (!this.plan) return;
+      const batch = this.batches[this.plan.cursor];
+      if (batch) {
+        set("active:" + this.plan.publisherId, { appId: batch.identity.appId, id: batch.id, planId: this.plan.id });
+        set("latest:" + batch.identity.publisherId + ":" + batch.identity.appId, batch.id);
+      }
     }
-    async handle(slot, r) {
-      const archived = [...this.archives.values()].find((archive) => archive.batch.tasks.some((task2) => reportBelongs(r, task2, slot.id)));
-      if (archived) {
-        const task2 = archived.batch.tasks.find((task3) => reportBelongs(r, task3, slot.id));
-        if (["stage", "result", "error"].includes(r.type)) await this.handleArchived(archived.batch, slot, task2, r);
-        return;
+    async ensureApp(batch) {
+      if (!this.currentIdentity || !sameIdentity(this.currentIdentity, batch.identity)) {
+        if (!this.adapter.openApplication) throw new Error("当前环境不支持切换目标应用");
+        this.currentIdentity = await this.adapter.openApplication(batch.identity, this.currentIdentity);
       }
-      const task = this.batch?.tasks.find((t) => t.assignmentId === r.assignmentId);
-      if (!task || !reportBelongs(r, task, slot.id) || slot.lastReport === r.id || this.handledReports.has(r.id)) return;
-      const cmd = get("command:" + slot.id, { seq: 0 });
-      if (cmd.ack === r.id) {
-        slot.lastReport = r.id;
-        this.handledReports.add(r.id);
-        if (["result", "error"].includes(r.type) && slot.busy === r.assignmentId) slot.busy = void 0;
-        return;
-      }
-      if (["success", "exists"].includes(task.status)) {
-        cmd.ack = r.id;
-        cmd.seq++;
-        set("command:" + slot.id, cmd);
-        slot.lastReport = r.id;
-        this.handledReports.add(r.id);
-        if (slot.busy === r.assignmentId) slot.busy = void 0;
-        return;
-      }
-      if (r.type === "intent") {
-        await this.handleIntent(this.batch, task, slot, r);
-        return;
-      }
-      slot.since = Math.max(slot.since, Math.min(Date.now(), r.at));
-      if (r.type === "stage") {
-        if (r.actual?.unitId && !task.actual?.unitId) task.actual = { ...task.actual, ...r.actual };
-        if (r.stage === "filling" && (task.status === "pending" || task.status === "filling" && r.reason)) transition(task, "filling", r.reason || "");
-        if (r.stage === "verifying" && ["submitting", "uncertain", "created-unverified"].includes(task.status)) transition(task, "verifying");
-      } else if (r.type === "result" || r.type === "error") {
-        const idMismatch = !!task.actual?.unitId && !!r.actual?.unitId && task.actual.unitId !== r.actual.unitId;
-        if (r.actual?.unitId && !idMismatch) task.actual = { ...task.actual, ...r.actual };
-        let status = r.status || "uncertain";
-        if (idMismatch) status = "created-unverified";
-        if (r.type === "error" && status === "uncertain" && !task.intentAt && !task.actual?.unitId && !cmd.grant && (cmd.blocked || this.provenUnsubmitted(slot, task, r, cmd))) status = "failed";
-        if (task.intentAt && status === "failed") status = task.actual?.unitId ? "created-unverified" : "uncertain";
-        if (status === "success" && (task.actual?.format !== this.batch.format || !sameIdentity(task.actual, this.batch.identity) || !matchesRequestedConfiguration(task.actual, task.floor, this.batch.mode, this.batch.partnerBidding))) status = "created-unverified";
-        if (["success", "exists"].includes(status) && ["submitting", "uncertain", "created-unverified"].includes(task.status)) transition(task, "verifying", "收集保存后的核验结果");
-        if (status === "created-unverified" && ["pending", "filling"].includes(task.status)) transition(task, "uncertain", "取得ID，配置待核验");
-        transition(task, status, idMismatch ? "执行页返回的ID与已取得ID不符；保留原ID等待核验" : r.reason || "执行页已返回");
-        slot.busy = void 0;
-        if (status === "success") {
-          this.batch.canaryPassed = true;
-          this.errors = 0;
-        } else if (status === "exists") this.errors = 0;
-        else if (["uncertain", "created-unverified"].includes(status)) {
-          await this.pause("存在提交结果或配置不确定项，先核验再继续");
-        } else if (status === "failed") this.errors++;
-        if (r.fatal || this.errors >= 2) await this.pause(r.fatal ? "登录、账号、权限、币种或公共页面结构异常" : "连续两条失败，已暂停；可核验后改为单页重试");
-      }
-      this.save();
-      cmd.ack = r.id;
-      cmd.seq++;
-      set("command:" + slot.id, cmd);
-      slot.lastReport = r.id;
-      this.handledReports.add(r.id);
-      if (this.batch.execution === "paged" && ["result", "error"].includes(r.type) && !slot.busy) this.scheduleCleanup(slot);
+      const actual = await this.adapter.identify();
+      if (!sameIdentity(actual, batch.identity) || actual.appName !== batch.identity.appName) throw new Error("当前账号或应用与计划不一致，已暂停");
+      this.currentIdentity = actual;
     }
-    async tick() {
-      if (this.tickBusy || this.actionBusy || !this.batch) return;
-      this.tickBusy = true;
+    async pump() {
+      if (this.pumping || this.disposed || this.readOnly || !this.plan || this.plan.phase !== "running") return;
+      this.pumping = true;
       try {
-        await Promise.all(this.drainReports());
-        this.collectArchives();
-        for (const slot of this.slots.values()) {
-          if (slot.closing) continue;
-          if (slot.busy && Date.now() - slot.since > 12e4) {
-            const t = this.batch.tasks.find((t2) => t2.assignmentId === slot.busy);
-            if (t && ["pending", "filling", "submitting", "verifying"].includes(t.status)) {
-              transition(t, t.actual?.unitId ? "created-unverified" : "uncertain", "执行页长时间无结果，可能被后台冻结；保留归属，不重派");
-              await this.pause("执行页超时，保留原执行页并先核验");
-              this.save();
-            }
+        while (!this.disposed && this.plan?.phase === "running") {
+          const batch = this.batches[this.plan.cursor];
+          if (!batch) {
+            this.plan.phase = "done";
+            this.plan.completedAt = (/* @__PURE__ */ new Date()).toISOString();
+            this.plan.reason = "全部应用任务已完成";
+            this.savePlan();
+            GM_deleteValue(PREFIX + "active:" + this.plan.publisherId);
+            this.release?.();
+            this.release = void 0;
+            this.refreshHistory();
+            this.notice("所有应用的任务已完成，请核对并导出结果。");
+            break;
           }
-        }
-        if (this.batch.stopRequestedAt && this.batch.phase !== "done") this.archiveStopped(this.batch);
-        if (this.batch.phase === "done") {
-          this.cleanupIdlePages();
-          return;
-        }
-        if (this.batch.phase === "paused" && !this.batch.tasks.some((t) => ["pending", "filling", "submitting", "verifying", "uncertain", "created-unverified"].includes(t.status)) && ![...this.slots.values()].some((s) => s.busy)) {
-          this.cleanupIdlePages();
-          if (this.cleanupWork.size || this.cleanupError) return;
-          this.batch.phase = "done";
-          this.save();
-          this.notice("批次执行结束，请核对并导出结果。");
-        }
-        if (this.batch.phase !== "running") return;
-        if (this.cleanupError) return;
-        if (Date.now() - this.lastIdentityCheck > 5e3 && !this.localBusy) {
-          this.lastIdentityCheck = Date.now();
-          if (!this.identityWork) {
-            const batch = this.batch;
-            this.identityWork = this.adapter.identify().then(async (identity) => {
-              if (this.batch !== batch) return;
-              if (!sameIdentity(identity, batch.identity)) {
-                await this.pause("主控账号或应用发生变化");
-                return;
-              }
-              this.identity = identity;
-              this.panel.update({ identity, identityError: "" });
-            }).catch(async (error) => {
-              if (this.batch === batch) await this.pause("当前身份无法确认：" + error.message);
-            }).finally(() => {
-              this.identityWork = void 0;
-            });
+          if (batch.tasks.every(finished)) {
+            batch.phase = "done";
+            batch.completedAt ??= (/* @__PURE__ */ new Date()).toISOString();
+            this.saveBatch(batch);
+            this.plan.cursor++;
+            this.savePlan();
+            this.setActive();
+            continue;
           }
-        }
-        const dispatchBatch = this.batch;
-        while (this.batch === dispatchBatch && dispatchBatch.phase === "running" && !this.localBusy) {
-          if (dispatchBatch.execution === "paged" && this.cleanupWork.size) break;
-          const busy = [...this.slots.values()].filter((slot2) => !!slot2.busy).length;
-          if (!canDispatch(dispatchBatch, busy)) break;
-          const task = dispatchBatch.tasks.find((t) => t.status === "pending" && !t.assignmentId && !t.intentAt && !t.actual?.unitId && Date.now() - Date.parse(t.logs.at(-1)?.at || dispatchBatch.createdAt) > Math.max(0, t.attempts - 1) * 3e3);
-          if (!task) break;
-          let slot = [...this.slots.values()].find((s) => !s.busy && !s.closing && (this.batch.execution === "single" ? s.id === "single:" + this.id : s.probePassed && s.batchId === this.batch.id && !!s.identity && sameIdentity(s.identity, this.batch.identity) && (dispatchBatch.execution !== "paged" || s.taskId === task.id)) && !s.tab?.closed);
-          if (!slot) {
-            if (this.batch.execution === "single") {
-              slot = { id: "single:" + this.id, since: Date.now() };
-              this.addSlot(slot);
-            } else {
-              if (busy > 0) break;
-              try {
-                if (dispatchBatch.execution === "paged") {
-                  await this.warmPaged();
-                  slot = [...this.slots.values()].find((candidate) => candidate.taskId === task.id && candidate.probePassed && !candidate.closing && !candidate.tab?.closed);
-                  if (!slot) throw new Error("未找到本行已预开的执行页");
-                } else slot = await this.probe();
-              } catch (error) {
-                if (this.batch !== dispatchBatch || dispatchBatch.phase !== "running") return;
-                throw error;
-              }
-            }
+          if (batch.tasks.some((task2) => !finished(task2) && task2.status !== "pending")) {
+            this.pause("存在失败或待核验结果，处理后再继续");
+            break;
           }
-          if (dispatchBatch.execution === "paged") await this.activatePagedSlot(slot);
-          if (this.batch !== dispatchBatch || dispatchBatch.phase !== "running" || !dispatchBatch.tasks.includes(task)) {
-            if (!slot.busy) await this.closeProbe(slot);
-            return;
+          const task = batch.tasks.find((task2) => task2.status === "pending" && !task2.assignmentId && !task2.intentAt && !task2.actual?.unitId);
+          if (!task) {
+            this.pause("存在原任务归属，禁止重复派发");
+            break;
           }
-          if (!this.localBusy && task.status === "pending" && !task.assignmentId) await this.dispatch(slot, task);
-        }
-        if (!this.batch.tasks.some((t) => ["pending", "filling", "submitting", "verifying"].includes(t.status)) && ![...this.slots.values()].some((s) => s.busy)) {
-          this.cleanupIdlePages();
-          if (this.cleanupWork.size || this.cleanupError) return;
-          this.batch.phase = this.batch.tasks.some((t) => ["uncertain", "created-unverified"].includes(t.status)) ? "paused" : "done";
-          this.save();
-          this.notice(this.batch.phase === "done" ? "批次执行结束，请核对并导出结果。" : "存在待核验结果，禁止自动重建。");
+          await this.ensureApp(batch);
+          if (this.plan.phase !== "running") break;
+          batch.controllerId = this.id;
+          batch.phase = "running";
+          this.saveBatch(batch);
+          await this.execute(batch, task);
         }
       } catch (error) {
-        this.reportTickPending = false;
-        throw error;
+        this.pause(error.message);
       } finally {
-        this.tickBusy = false;
-        if (this.reportTickPending) this.reportChanged();
+        this.pumping = false;
+        if (this.plan?.phase === "done") {
+          this.release?.();
+          this.release = void 0;
+        }
+        this.publish();
       }
     }
+    permission(batch, task, job, beforeClick) {
+      const plan = this.plan && get(planKey(this.plan.publisherId, this.plan.id), void 0);
+      const stored = get(batchKey(batch), void 0), command = get("command:" + job.workerId, { seq: 0 });
+      const assigned = stored?.tasks.find((row) => row.id === task.id);
+      if (!plan || plan.id !== this.plan?.id || plan.controllerId !== this.id || plan.phase !== "running" || this.plan.phase !== "running" || !stored || stored.controllerId !== this.id || stored.phase !== "running" || assigned?.assignmentId !== job.assignmentId || assigned.workerId !== job.workerId || command.job?.assignmentId !== job.assignmentId || command.job.task.id !== task.id || command.blocked) throw new Error("计划已暂停、停止或归属变化，未点击创建");
+      if ((beforeClick || task.intentAt) && (!command.grant || command.grant.assignmentId !== job.assignmentId || command.grant.expires <= Date.now())) throw new Error("提交许可缺失或过期，未点击创建");
+    }
+    async execute(batch, task) {
+      const request = taskSettings(batch, task), workerId = "single:" + this.id;
+      task.assignmentId = uuid();
+      task.workerId = workerId;
+      task.attempts++;
+      const job = { batch: {
+        id: batch.id,
+        identity: structuredClone(batch.identity),
+        format: request.format,
+        mode: request.mode,
+        partnerBidding: request.partnerBidding,
+        controllerId: this.id,
+        phase: "running"
+      }, task: structuredClone(task), assignmentId: task.assignmentId, workerId, kind: "create" };
+      this.saveBatch(batch);
+      set("command:" + workerId, { seq: 1, job });
+      await performSerialJob(job, this.adapter, async (data) => {
+        const report = { ...data, id: uuid(), at: Date.now(), workerId };
+        if (!reportBelongs(report, task, workerId)) throw new Error("本地回执与任务分配不匹配");
+        if (report.type === "intent") {
+          this.permission(batch, task, job);
+          if (task.intentAt || task.actual?.unitId) throw new Error("本任务已有提交记录，禁止重复许可");
+          const identity = await this.adapter.identify();
+          this.permission(batch, task, job);
+          if (!sameIdentity(identity, batch.identity) || identity.appName !== batch.identity.appName) throw new Error("提交前应用身份不一致");
+          task.intentAt = (/* @__PURE__ */ new Date()).toISOString();
+          transition(task, "submitting", "提交意图已持久化");
+          this.saveBatch(batch);
+          const command = get("command:" + workerId, { seq: 0 });
+          set("command:" + workerId, { ...command, seq: command.seq + 1, ack: report.id, grant: { assignmentId: job.assignmentId, expires: Date.now() + 1e4 } });
+        } else if (report.type === "stage") {
+          this.mergeActual(task, report.actual);
+          const prior = get("journal:" + job.assignmentId, void 0);
+          if (prior && prior.state !== "done" && (!prior.report?.actual?.unitId || report.actual?.unitId)) set("journal:" + job.assignmentId, { ...prior, report });
+          if (report.stage === "filling") transition(task, "filling", report.reason);
+          else if (report.stage === "verifying" || report.stage === "created") transition(task, "verifying", report.stage === "created" ? "已记录本次真实 ID" : report.reason);
+          this.saveBatch(batch);
+        } else if (report.type === "result" || report.type === "error") {
+          set("journal:" + job.assignmentId, { assignmentId: job.assignmentId, taskId: task.id, batchId: batch.id, state: "done", report });
+          this.applyTerminal(batch, task, report);
+          this.saveBatch(batch);
+          const command = get("command:" + workerId, { seq: 0 });
+          set("command:" + workerId, { ...command, seq: command.seq + 1, ack: report.id, grant: void 0 });
+          if (!finished(task) && this.plan?.phase === "running") this.pause(task.reason || "存在待处理结果");
+        }
+      }, (beforeClick) => this.permission(batch, task, job, beforeClick));
+    }
+    mergeActual(task, actual) {
+      if (!actual) return;
+      if (task.actual?.unitId && actual.unitId && task.actual.unitId !== actual.unitId) throw new Error("回执返回了不同 ID，保留原 ID 等待核验");
+      task.actual = { ...task.actual, ...actual, ...task.actual?.unitId ? { unitId: task.actual.unitId } : {} };
+    }
+    verificationState(task, reason) {
+      if (task.status === "pending" || task.status === "filling") transition(task, "uncertain", reason);
+      if (task.status !== "verifying") transition(task, "verifying", reason);
+    }
+    markUncertain(task, status, reason) {
+      if (finished(task)) return;
+      if (status === "created-unverified" && !["submitting", "verifying", "uncertain", "created-unverified"].includes(task.status)) this.verificationState(task, reason);
+      transition(task, status, reason);
+    }
+    applyTerminal(batch, task, report) {
+      if (finished(task)) return;
+      this.mergeActual(task, report.actual);
+      const request = taskSettings(batch, task), actual = task.actual;
+      task.format = request.format;
+      task.mode = request.mode;
+      task.partnerBidding = request.partnerBidding;
+      const verified = report.status === "success" && !!actual?.verified && actual.name === task.name && actual.format === request.format && new RegExp("^ca-app-" + batch.identity.publisherId + "/\\d{10}$").test(actual.unitId ?? "") && sameIdentity(actual, batch.identity) && matchesRequestedConfiguration(actual, task.floor, request.mode, request.partnerBidding);
+      if (verified) {
+        this.verificationState(task, "读取保存配置");
+        transition(task, "success", report.reason || "保存后配置核验一致");
+      } else if (actual?.unitId) this.markUncertain(task, "created-unverified", report.reason || "已取得 ID，配置待核验");
+      else if (task.intentAt || report.status === "uncertain") this.markUncertain(task, "uncertain", report.reason || "提交结果待核验");
+      else if (task.status !== "stopped") transition(task, "failed", report.reason || "尚未提交，任务失败");
+    }
+    pause(reason) {
+      if (!this.plan || this.readOnly || this.plan.phase === "done") return;
+      this.plan.phase = "paused";
+      this.plan.reason = reason;
+      for (const batch of this.batches) if (batch.phase === "running") {
+        batch.phase = "paused";
+        this.saveBatch(batch);
+      }
+      this.savePlan();
+      this.notice(reason);
+    }
+    async resume() {
+      if (!this.plan || this.plan.phase !== "paused" || this.plan.stoppedAt) throw new Error("当前计划不能继续");
+      if (this.pumping) throw new Error("正在收集原任务结果，请稍后继续");
+      if (this.batches.some((batch) => batch.tasks.some((task) => unresolved(task) || task.status === "failed" || task.status === "conflict"))) throw new Error("请先核验已有提交，或重试明确失败项");
+      await this.acquire(this.plan.publisherId);
+      this.plan.controllerId = this.id;
+      for (const batch of this.batches) if (batch.phase !== "done") {
+        batch.controllerId = this.id;
+        this.saveBatch(batch);
+      }
+      this.plan.phase = "running";
+      this.plan.reason = "";
+      this.savePlan();
+      this.setActive();
+      this.notice("计划已继续，只执行尚未提交的任务。");
+      void this.pump();
+    }
+    stop() {
+      if (!this.plan || this.readOnly || this.plan.phase === "done") return;
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      this.plan.phase = "done";
+      this.plan.stoppedAt = now;
+      this.plan.completedAt = now;
+      this.plan.reason = "用户停止";
+      this.savePlan();
+      for (const batch of this.batches) {
+        batch.stopRequestedAt = now;
+        batch.phase = "done";
+        batch.completedAt ??= now;
+        for (const task of batch.tasks) {
+          if (task.status === "pending" && !task.assignmentId && !task.intentAt && !task.actual?.unitId) transition(task, "stopped", "用户停止，尚未执行");
+          if (task.workerId && task.assignmentId) {
+            const command = get("command:" + task.workerId, void 0);
+            if (command?.job?.assignmentId === task.assignmentId) set("command:" + task.workerId, { ...command, seq: command.seq + 1, grant: void 0, blocked: "计划已停止" });
+          }
+        }
+        this.saveBatch(batch);
+      }
+      GM_deleteValue(PREFIX + "active:" + this.plan.publisherId);
+      this.refreshHistory();
+      this.notice("已停止。已有 ID 和提交记录保留，未决结果可在历史中核验。");
+      if (!this.pumping) {
+        this.release?.();
+        this.release = void 0;
+      }
+    }
+    async retry() {
+      if (!this.plan || this.plan.phase !== "paused" || this.pumping || this.readOnly) throw new Error("请先暂停并收齐结果");
+      let count = 0;
+      for (const batch of this.batches) {
+        for (const task of batch.tasks) if (mayRetry(task)) {
+          task.assignmentId = void 0;
+          task.workerId = void 0;
+          transition(task, "pending", "明确未提交，等待用户继续");
+          count++;
+        }
+        this.saveBatch(batch);
+      }
+      this.notice(`已准备 ${count} 条明确未提交的重试任务，请点击继续。`);
+    }
+    historyBatches(id) {
+      if (!this.catalog) throw new Error("请先识别当前发布商");
+      if (id.includes("|")) {
+        const ids = [...new Set(id.split("|"))];
+        if (ids.length > 100) throw new Error("一次最多选择 100 个历史条目");
+        return [...new Map(ids.flatMap((id2) => this.historyBatches(id2)).map((batch) => [batchKey(batch), batch])).values()];
+      }
+      if (id.startsWith("plan:")) {
+        const plan = get(planKey(this.catalog.publisherId, id.slice(5)), void 0);
+        if (!plan || plan.schema !== 2 || plan.publisherId !== this.catalog.publisherId || !validId2(plan.id)) throw new Error("历史计划无效");
+        return plan.batches.map((ref) => this.readBatch(plan.publisherId, ref.appId, ref.id));
+      }
+      const match = id.match(/^batch:(ca-app-pub-\d{16}~\d{10}):([\w-]{20,80})$/);
+      if (!match) throw new Error("请选择有效历史任务");
+      return [this.readBatch(this.catalog.publisherId, match[1], match[2])];
+    }
+    async viewHistory(id) {
+      this.viewed = id ? this.historyBatches(id) : [];
+      this.panel.update({ viewedBatches: this.viewed });
+    }
+    async restoreHistory(id) {
+      if (id.includes("|")) throw new Error("请选择一个计划或批次进行恢复");
+      this.requireEditable();
+      const batches = this.historyBatches(id);
+      if (batches.every((batch) => batch.phase === "done")) throw new Error("所选历史任务已结束，可查看、核验或导出");
+      await this.acquire(batches[0].identity.publisherId);
+      try {
+        this.assertActiveAvailable(batches[0].identity.publisherId, id.startsWith("plan:") ? id.slice(5) : void 0, id.startsWith("batch:") ? batches[0].id : void 0);
+        if (id.startsWith("plan:")) {
+          const plan = get(planKey(batches[0].identity.publisherId, id.slice(5)), void 0);
+          set("latest-plan:" + plan.publisherId, plan.id);
+          await this.load();
+          return;
+        }
+        const batch = batches[0], groups = batch.tasks.map((task) => {
+          const request = taskSettings(batch, task);
+          return { ...request, prefix: "", prefixEnabled: false, rows: [{ name: task.name, floor: task.floor }] };
+        });
+        const created = createSerialPlan({ apps: [batch.identity], groups }, this.id, location.href);
+        this.plan = {
+          ...created.plan,
+          startedAt: batch.startedAt ?? batch.confirmedAt ?? created.plan.startedAt,
+          ...batch.stopRequestedAt ? { stoppedAt: batch.stopRequestedAt } : {},
+          batches: [{ appId: batch.identity.appId, id: batch.id }]
+        };
+        this.batches = [batch];
+        batch.controllerId = this.id;
+        batch.planId = this.plan.id;
+        batch.execution = "single";
+        batch.concurrency = 1;
+        batch.phase = "paused";
+        this.recoverBatch(batch);
+        this.saveBatch(batch);
+        this.savePlan();
+        set("latest-plan:" + this.plan.publisherId, this.plan.id);
+        this.setActive();
+        this.panel.update({ restoreConfig: { apps: [batch.identity], groups } });
+        this.refreshHistory();
+        this.notice("已恢复原批次，先核验已有提交后再继续；原 ID 和分配保留。");
+      } finally {
+        this.releaseWhenIdle();
+      }
+    }
+    async verify(historyId = "") {
+      if (this.pumping || this.plan?.phase === "running" || this.readOnly) throw new Error("请先暂停并收齐原执行结果");
+      const batches = historyId ? this.historyBatches(historyId) : this.batches;
+      if (!batches.length) throw new Error("没有可核验的任务");
+      await this.acquire(batches[0].identity.publisherId);
+      try {
+        if (historyId) this.viewed = batches;
+        for (const batch of batches) {
+          for (const task of batch.tasks.filter(unresolved)) {
+            const id = task.actual?.unitId;
+            if (!id) continue;
+            const request = taskSettings(batch, task);
+            this.verificationState(task, "只读核验已知广告位 ID");
+            this.saveBatch(batch);
+            try {
+              await this.ensureApp(batch);
+              if (!this.adapter.verifyById) throw new Error("当前页面无法按 ID 核验");
+              const actual = await this.adapter.verifyById(batch.identity, id, task.name, request.format, task.floor, request.mode, request.partnerBidding);
+              if (actual.unitId !== id) throw new Error("核验返回不同 ID，保留原 ID");
+              this.applyTerminal(batch, task, { id: uuid(), workerId: task.workerId ?? "", at: Date.now(), type: "result", status: actual.verified ? "success" : "created-unverified", actual, reason: "已按原 ID 核验保存配置" });
+            } catch (error) {
+              this.markUncertain(task, "created-unverified", "只读核验失败：" + error.message);
+            }
+            this.saveBatch(batch);
+          }
+        }
+        this.publish();
+        this.notice("只读核验完成。未取得 ID 的任务继续保留；核验通过后由你点击继续。");
+      } finally {
+        this.releaseWhenIdle();
+      }
+    }
+    async enrichHistory(historyId = "", filter = {}) {
+      if (this.pumping || this.plan?.phase === "running" || this.readOnly) throw new Error("请先暂停创建任务，再补充历史信息");
+      const batches = historyId ? this.historyBatches(historyId) : this.batches;
+      if (!batches.length) throw new Error("没有可补充的历史任务");
+      await this.acquire(batches[0].identity.publisherId);
+      let checked = 0, failed = 0;
+      const total = batches.reduce((sum, batch) => sum + batch.tasks.filter((task) => task.actual?.unitId && matchesResult(batch, task, filter)).length, 0);
+      try {
+        if (historyId) this.viewed = batches;
+        for (const batch of batches) {
+          if (!batch.identity.appName) {
+            const known = this.catalog?.apps.find((app) => sameIdentity(app, batch.identity));
+            if (known) batch.identity.appName = known.appName;
+          }
+          for (const task of batch.tasks.filter((task2) => matchesResult(batch, task2, filter))) {
+            const id = task.actual?.unitId;
+            if (!id) continue;
+            const request = taskSettings(batch, task);
+            this.notice(`正在只读补充历史信息 ${checked + 1}/${total}：${batch.identity.appName} / ${task.name}`);
+            try {
+              if (!batch.identity.appName) throw new Error("应用名称缺失，请先在所有应用页重新识别");
+              await this.ensureApp(batch);
+              if (!this.adapter.verifyById) throw new Error("当前页面不支持按 ID 核验");
+              const actual = await this.adapter.verifyById(batch.identity, id, task.name, request.format, task.floor, request.mode, request.partnerBidding);
+              if (!actual.verified || actual.unitId !== id || actual.name !== task.name || actual.format !== request.format || !sameIdentity(actual, batch.identity) || !matchesRequestedConfiguration(actual, task.floor, request.mode, request.partnerBidding)) throw new Error("保存后的配置与原请求不一致，保留历史原值");
+              if (finished(task)) {
+                task.actual = actual;
+                task.format = request.format;
+                task.mode = request.mode;
+                task.partnerBidding = request.partnerBidding;
+              } else {
+                this.verificationState(task, "只读补充原 ID 信息");
+                this.applyTerminal(batch, task, { id: uuid(), workerId: task.workerId ?? "", at: Date.now(), type: "result", status: "success", actual, reason: "已按原 ID 补充并核验保存信息" });
+              }
+              delete task.historyCheckError;
+            } catch (error) {
+              failed++;
+              task.historyCheckError = error.message;
+            }
+            task.historyCheckedAt = (/* @__PURE__ */ new Date()).toISOString();
+            checked++;
+            this.saveBatch(batch);
+          }
+        }
+        this.notice(`历史信息补充结束：已核对 ${checked} 条，${failed} 条未能补充；原 ID 和创建记录保留。`);
+      } finally {
+        this.releaseWhenIdle();
+      }
+    }
+    async recordId(batchId, taskId, id) {
+      if (this.pumping || this.plan?.phase === "running" || this.readOnly) throw new Error("请先暂停再录入 ID");
+      const batch = [...this.batches, ...this.viewed].find((batch2) => batch2.id === batchId), task = batch?.tasks.find((task2) => task2.id === taskId);
+      if (!batch || !task || !task.intentAt || !unresolved(task) || !new RegExp("^ca-app-" + batch.identity.publisherId + "/\\d{10}$").test(id)) throw new Error("任务或广告位 ID 无效");
+      if (task.actual?.unitId && task.actual.unitId !== id) throw new Error("已有不同的原 ID，禁止覆盖");
+      await this.acquire(batch.identity.publisherId);
+      task.actual = { ...task.actual, unitId: id, publisherId: batch.identity.publisherId, appId: batch.identity.appId, verified: false };
+      this.markUncertain(task, "created-unverified", "已记录成功说明中的 ID，等待核验");
+      this.saveBatch(batch);
+      const history = this.viewed.includes(batch) && !this.batches.includes(batch) ? "batch:" + batch.identity.appId + ":" + batch.id : "";
+      await this.verify(history);
+    }
+    export(filter, historyId = "", viewFilter = {}) {
+      const batches = filterResults(historyId ? this.historyBatches(historyId) : this.batches, viewFilter);
+      if (!batches.length) throw new Error("没有可导出的结果");
+      const csv = batches.map((batch, index) => {
+        const part = exportCsv(batch, filter);
+        return index ? part.slice(part.indexOf("\r\n") + 2) : part;
+      }).join("");
+      download("AdMob-" + (historyId ? "history" : this.plan?.id ?? batches[0].id) + "-" + filter + ".csv", csv, "text/csv;charset=utf-8");
+    }
+    copy(historyId = "") {
+      const batches = historyId ? this.historyBatches(historyId) : this.batches;
+      GM_setClipboard(copyDetailedResults(batches), "text");
+      const count = batches.reduce((sum, batch) => sum + batch.tasks.length, 0);
+      this.notice(`已一次性复制 ${batches.length} 个应用批次、${count} 条任务的全部五列信息。未取得 ID 的单元格留空。`);
+    }
     diagnostics() {
-      const data = { schema: 1, at: (/* @__PURE__ */ new Date()).toISOString(), userAgent: navigator.userAgent, origin: location.origin, capabilities: { webLocks: !!navigator.locks, gmStorage: typeof GM_getValue === "function", gmNotifications: typeof GM_addValueChangeListener === "function", gmTabs: typeof GM_openInTab === "function" }, phase: this.batch?.phase, counts: this.batch?.tasks.reduce((a, t) => (a[t.status] = (a[t.status] || 0) + 1, a), {}), workers: [...this.slots.values()].map((s) => ({ busy: !!s.busy, probePassed: !!s.probePassed, closed: s.tab?.closed })), page: this.adapter.diagnostics() };
-      download("AdMob-脱敏诊断-" + (/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-") + ".json", JSON.stringify(data, null, 2), "application/json;charset=utf-8");
+      download("AdMob-diagnostics-" + Date.now() + ".json", JSON.stringify({ schema: 2, at: (/* @__PURE__ */ new Date()).toISOString(), phase: this.plan?.phase, counts: this.batches.map((batch) => batch.tasks.reduce((counts, task) => {
+        counts[task.status] = (counts[task.status] ?? 0) + 1;
+        return counts;
+      }, {})), page: this.adapter.diagnostics() }, null, 2), "application/json;charset=utf-8");
     }
   };
 
-  // src/main.ts
+  // workspace:src/main.ts
   function saveTab(state) {
     try {
       if (typeof GM_saveTab === "function") GM_saveTab(state);
@@ -4209,10 +3694,14 @@ ${csvCell2(name)},${csvCell2(floor)}`, { mode: requestedMode() })[0];
   }
   async function main() {
     if (window.top !== window.self || document.getElementById("abc-panel-host") || document.getElementById("abc-batch-creator") || document.getElementById("abc-worker-status")) return;
-    const state = await initializeTab(location.href);
     const adapter = new AdMobAdapter();
-    if (typeof state.abcWorkerId === "string") await runWorker(state.abcWorkerId, adapter);
-    else await new Controller(adapter).init();
+    if (new URL(location.href).searchParams.has("__admob_batch_worker")) {
+      const status = document.createElement("div");
+      status.id = "abc-worker-status";
+      status.style.cssText = "position:fixed;right:12px;bottom:12px;z-index:2147483647;padding:12px;background:#edf4ff;color:#244f84;font:14px sans-serif";
+      status.textContent = "这是旧版执行页。请保留已有成功说明，在主页面历史任务中按原 ID 核验。新版任务统一在当前页串行执行。";
+      document.body.append(status);
+    } else await new SerialController(adapter).init();
   }
   void main().catch((error) => {
     const box = document.createElement("div");

@@ -6,6 +6,7 @@ import { get, set, uuid, holdLock, sameIdentity, waitFor, download, listen } fro
 import type { Command, Job, Journal, Report } from './protocol.ts';
 import { reportBelongs, mayRetry, canDispatch, canSubmitPrepared, needsVerification } from './protocol.ts';
 import { performJob } from './worker.ts';
+import { listPresets, savePreset, deletePreset } from './presets.ts';
 
 interface Slot {id:string;busy?:string;since:number;lastReport?:string;tab?:{close():void;closed:boolean;focus?():void;onclose?:()=>void};probePassed?:boolean;identity?:Identity;batchId?:string;removeReportListener?:()=>void;taskId?:string;closing?:boolean;directCreate?:boolean}
 class WorkerCapabilityUnavailable extends Error {}
@@ -32,6 +33,8 @@ export class Controller {
       verifyHistory:id=>this.action(()=>this.verifyHistory(id)),
       recordHistoryObservedId:(id,taskId,unitId)=>this.action(()=>this.recordHistoryObservedId(id,taskId,unitId)),
       history:async()=>this.refreshHistory(),
+      savePreset:async(name,config,id)=>{const preset=savePreset(name,config,id);this.panel.update({presets:listPresets()});return preset;},
+      deletePreset:async id=>{deletePreset(id);this.panel.update({presets:listPresets()});},
       viewHistory:async id=>{this.selectedHistoryId=id;this.panel.update({historyBatch:id?this.readHistory(id):undefined});},
       degrade:async()=>{this.requireBatch();await this.pause('用户降级单页');this.batch!.execution='single';this.batch!.concurrency=1;this.save();this.notice('已降级单页。旧执行页仍保留并继续收集结果；点击继续后，后续任务在当前页处理。');},
       switchToPaged:()=>this.action(()=>this.switchToPaged()),
@@ -40,6 +43,7 @@ export class Controller {
       diagnostics:async()=>this.diagnostics(),probe:()=>this.action(()=>this.checkCrossPage(this.panel.getConfig().execution==='paged'))
     });
     this.panel.update({capabilities:'并发模式批量打开创建页，逐页核验并关闭。串行模式使用当前页。'});
+    this.panel.update({presets:listPresets()});
     try{await this.identify();await this.load();this.refreshHistory();}catch(e){this.panel.update({identityError:(e as Error).message});}
     setInterval(()=>void this.tick().catch(e=>this.pause('调度异常：'+(e as Error).message)),1200);
     window.addEventListener('beforeunload',()=>{
@@ -304,7 +308,7 @@ export class Controller {
       const report=this.savedReport(slot);
       if(report && ['result','error'].includes(report.type))await this.handle(slot,report);
     }
-    this.notice(batch.phase==='draft'?'已恢复未确认草稿。检查清单后点击开始创建，将自动检查执行条件。':batch.phase==='done'?'已恢复已结束批次，可查看历史结果或填写新清单。':'已恢复历史批次并暂停。提交过或结果不确定的任务只允许先核验；点击继续才会派发尚未提交的任务。');
+    this.notice(batch.startupError?'上次启动检查失败：'+batch.startupError+'。清单及未提交状态已保留。':batch.phase==='draft'?'已恢复未确认草稿。检查清单后点击开始创建，将自动检查执行条件。':batch.phase==='done'?'已恢复已结束批次，可查看历史结果或填写新清单。':'已恢复历史批次并暂停。提交过或结果不确定的任务只允许先核验；点击继续才会派发尚未提交的任务。');
   }
   signature(config:PanelConfig):string{return JSON.stringify([config.format,config.partnerBidding?'disabled':config.mode ?? 'manual',config.partnerBidding ?? false,config.concurrency,config.execution,config.rows,this.identity?.publisherId,this.identity?.appId]);}
   private checkConfirmedIdentity(config:PanelConfig):void{
@@ -319,8 +323,9 @@ export class Controller {
     url.search='';url.hash='';url.searchParams.set('__admob_batch_worker',id);
     return url.href;
   }
-  private waitForProbe(slot:Slot,nonce:string,timeout=25000):Promise<Report>{
+  private waitForProbe(slot:Slot,nonce:string,timeout=25000,guard=()=>{}):Promise<Report>{
     return waitFor(()=>{
+      guard();
       const reply=get<Report|undefined>('report:'+slot.id,undefined);
       return reply?.workerId===slot.id && reply.type==='hello' && reply.probe?.nonce===nonce?reply:undefined;
     },timeout,'report:'+slot.id);
@@ -348,24 +353,33 @@ export class Controller {
         if(!slot.tab || typeof slot.tab.focus!=='function')throw new WorkerCapabilityUnavailable('浏览器无法切换到批量打开的创建页');
         this.addSlot(slot);
       }
-      const replies=await Promise.allSettled(slots.map(slot=>this.waitForProbe(slot,nonce,5000)));
+      const replies=await Promise.allSettled(slots.map(slot=>this.waitForProbe(slot,nonce,5000,checkBatch)));
       for(const [index,reply] of replies.entries()){
         checkBatch();
         const slot=slots[index];
         let hello=reply.status==='fulfilled'?reply.value:get<Report|undefined>('report:'+slot.id,undefined);
         if(hello?.workerId!==slot.id || hello.type!=='hello' || hello.probe?.nonce!==nonce){
           // Chromium may defer loading a background tab until it is selected.
-          slot.tab!.focus!();
-          hello=await this.waitForProbe(slot,nonce,20000).catch(()=>{
-            throw new WorkerCapabilityUnavailable('创建页启动超时，未提交广告位');
-          });
+          const deadline=Date.now()+60000;
+          const progress=()=>this.notice(`创建页启动检查：已核对 ${slots.filter(page=>page.probePassed).length}/${slots.length} 页，等待第 ${index+1} 页回应，剩余 ${Math.max(0,Math.ceil((deadline-Date.now())/1000))} 秒；当前未提交广告位。`);
+          slot.tab!.focus!();progress();
+          const timer=setInterval(progress,1000);
+          try{
+            hello=await this.waitForProbe(slot,nonce,60000,checkBatch).catch(error=>{
+              checkBatch();
+              if(!/超时|timeout/i.test((error as Error).message))throw error;
+              throw new WorkerCapabilityUnavailable(`创建页启动超时：第 ${index+1}/${slots.length} 页未回应，已核对 ${slots.filter(page=>page.probePassed).length} 页，未提交广告位`);
+            });
+          }finally{clearInterval(timer);}
         }
         if(!hello.probe?.locked)throw new WorkerCapabilityUnavailable('创建页跨页锁检查未通过');
         slot.lastReport=hello.id;slot.probePassed=true;
+        this.notice(`创建页启动检查：已核对 ${slots.filter(page=>page.probePassed).length}/${slots.length} 页；当前未提交广告位。`);
       }
       checkBatch();
       return slots.reverse();
     }catch(error){
+      this.notice('创建页启动检查失败：'+(error as Error).message+'；正在关闭本次尚未派发的检查页…');
       await Promise.allSettled(slots.map(slot=>this.closeProbe(slot)));
       throw error;
     }finally{release();}
@@ -374,7 +388,15 @@ export class Controller {
     const batch=this.batch!;
     const opened=new Set([...this.slots.values()].filter(slot=>slot.batchId===batch.id && slot.probePassed && !slot.closing && !slot.tab?.closed).map(slot=>slot.taskId));
     const tasks=batch.tasks.filter(task=>task.status==='pending' && !task.assignmentId && !task.intentAt && !task.actual?.unitId && !opened.has(task.id));
-    await this.openCreatePages(batch.identity,tasks.map(task=>task.id),batch);
+    try{
+      await this.openCreatePages(batch.identity,tasks.map(task=>task.id),batch);
+      if(batch.startupError){delete batch.startupError;delete batch.startupFailedAt;this.save();}
+    }catch(error){
+      if(this.batch===batch && !batch.stopRequestedAt && ['draft','paused'].includes(batch.phase)){
+        batch.startupError=(error as Error).message;batch.startupFailedAt=new Date().toISOString();this.save();
+      }
+      throw error;
+    }
   }
   async activatePagedSlot(slot:Slot):Promise<void>{
     if(!slot.tab || typeof slot.tab.focus!=='function' || slot.tab.closed)throw new Error('创建页缺少可用的前台切换句柄，未提交任务');
@@ -567,7 +589,9 @@ export class Controller {
       this.notice('跨页检查 1/3：正在检查主控锁和 GM 存取…');
       await this.acquire();
       if(checkFocus){
-        const probes=await this.openCreatePages(identity,[undefined,undefined]);
+        const count=Math.max(2,this.panel.getConfig().rows.length);
+        this.notice(`跨页检查：按当前清单打开 ${count} 个创建页，仅检查启动、前台及身份，不创建广告位…`);
+        const probes=await this.openCreatePages(identity,Array.from({length:count},()=>undefined));
         try{
           for(const slot of probes)await this.activatePagedSlot(slot);
         }finally{
@@ -575,7 +599,7 @@ export class Controller {
           for(const slot of probes.reverse())closed.push(await this.closeProbe(slot));
           if(closed.includes(false))throw new Error('部分诊断执行页尚未确认关闭');
         }
-        this.notice('跨页检查通过：已批量打开两个创建页，均完成前台核对和关闭。');
+        this.notice(`跨页检查通过：已批量打开 ${count} 个创建页，均完成前台核对和关闭。`);
       }else await this.probe(true,true,'跨页检查');
     }catch(error){this.notice('跨页检查失败：'+(error as Error).message);throw error;}
     finally{

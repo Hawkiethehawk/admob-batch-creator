@@ -1,6 +1,5 @@
 import { AdMobAdapter } from './adapter.ts';
-import { Controller } from './controller.ts';
-import { runWorker } from './worker.ts';
+import { SerialController } from './serial-controller.ts';
 import { tabState, uuid } from './gm.ts';
 
 function saveTab(state:Record<string,unknown>):void {
@@ -23,10 +22,12 @@ export async function initializeTab(href:string):Promise<Record<string,unknown>>
 
 async function main():Promise<void>{
   if(window.top!==window.self || document.getElementById('abc-panel-host') || document.getElementById('abc-batch-creator') || document.getElementById('abc-worker-status'))return;
-  const state=await initializeTab(location.href);
   const adapter=new AdMobAdapter();
-  if(typeof state.abcWorkerId==='string')await runWorker(state.abcWorkerId,adapter);
-  else await new Controller(adapter).init();
+  if(new URL(location.href).searchParams.has('__admob_batch_worker')){
+    const status=document.createElement('div');status.id='abc-worker-status';
+    status.style.cssText='position:fixed;right:12px;bottom:12px;z-index:2147483647;padding:12px;background:#edf4ff;color:#244f84;font:14px sans-serif';
+    status.textContent='这是旧版执行页。请保留已有成功说明，在主页面历史任务中按原 ID 核验。新版任务统一在当前页串行执行。';document.body.append(status);
+  }else await new SerialController(adapter).init();
 }
 void main().catch(error=>{
   const box=document.createElement('div');box.id='abc-batch-creator';

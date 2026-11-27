@@ -1614,6 +1614,59 @@ test('paged mode preopens every task and waits for exact close confirmation befo
   assert.equal(f.calls.submit,0,'only explicit simulated results were used');
 });
 
+test('paged startup accepts a cold page that responds thirty seconds after focus and reports progress',async t=>{
+  const f=diagnosticDraft();f.controller.batch=undefined;storage.clear();valueEvents(t);
+  t.mock.timers.enable({apis:['Date','setInterval','setTimeout'],now:Date.now()});
+  let focused=0;
+  t.mock.method(globalThis,'GM_openInTab',(url:string)=>{
+    const id=new URL(url).searchParams.get('__admob_batch_worker')!;
+    return {closed:false,close(){this.closed=true;},focus(){
+      focused++;setTimeout(()=>{
+        const command=GM_getValue<Command>(PREFIX+'command:'+id);
+        GM_setValue(PREFIX+'report:'+id,{id:crypto.randomUUID(),workerId:id,at:Date.now(),type:'hello',probe:{nonce:command.probe!.nonce,locked:true,notifications:false}} satisfies Report);
+      },30000);
+    }};
+  });
+  const config={format:'interstitial' as const,mode:'manual' as const,execution:'paged' as const,concurrency:1,text:'Cold,60',rows:parseInput('Cold,60'),confirmedIdentity:clone(identity)};
+  const starting=f.controller.start(config);await flushMicrotasks();
+  t.mock.timers.tick(5000);await flushMicrotasks();assert.equal(focused,1);
+  assert.ok(JSON.stringify(f.updates).includes('剩余'));
+  t.mock.timers.tick(30000);await starting;
+  assert.equal(f.controller.batch!.phase,'running');
+  assert.equal(f.controller.batch!.tasks[0].assignmentId,undefined);assert.equal(f.calls.submit,0);
+});
+
+test('a stop during cold-page startup cancels the wait and never records a new submission',async t=>{
+  const f=diagnosticDraft();f.controller.batch=undefined;storage.clear();
+  t.mock.timers.enable({apis:['Date','setInterval','setTimeout'],now:Date.now()});
+  let closed=0;
+  t.mock.method(globalThis,'GM_openInTab',()=>({closed:false,focus(){},close(){this.closed=true;closed++;}}));
+  const config={format:'interstitial' as const,execution:'paged' as const,concurrency:1,text:'Cancel,60',rows:parseInput('Cancel,60'),confirmedIdentity:clone(identity)};
+  const starting=f.controller.start(config);const rejected=assert.rejects(starting,/批次已变化/);await flushMicrotasks();
+  t.mock.timers.tick(5000);await flushMicrotasks();
+  f.controller.batch!.stopRequestedAt=new Date().toISOString();
+  t.mock.timers.tick(400);await rejected;
+  assert.equal(closed,1);assert.equal(f.calls.submit,0);
+  assert.ok(f.controller.batch!.tasks.every(task=>!task.intentAt && !task.assignmentId));
+});
+
+test('failed paged startup is durable across reload and a successful fresh start clears it',async t=>{
+  const f=diagnosticDraft();f.controller.batch=undefined;storage.clear();
+  const internal=f.controller as unknown as {openCreatePages:()=>Promise<unknown[]>};
+  const mock=t.mock.method(internal,'openCreatePages',async()=>{throw new Error('创建页启动超时：第 2/10 页未回应');});
+  const config={format:'interstitial' as const,execution:'paged' as const,concurrency:1,text:'Durable,60',rows:parseInput('Durable,60'),confirmedIdentity:clone(identity)};
+  await assert.rejects(f.controller.start(config),/创建页启动超时/);
+  const failed=f.controller.batch!;assert.equal(failed.phase,'draft');assert.equal(failed.startedAt,undefined);
+  assert.match(GM_getValue<Batch>(key(failed)).startupError!,/第 2\/10 页/);
+  assert.ok(failed.tasks.every(task=>!task.intentAt && !task.assignmentId));
+  await f.controller.load();
+  assert.ok(JSON.stringify(f.updates).includes('上次启动检查失败'));
+  mock.mock.mockImplementation(async()=>[]);
+  await f.controller.start(config);
+  assert.equal(f.controller.batch!.phase,'running');assert.equal(f.controller.batch!.startupError,undefined);
+  assert.equal(f.calls.submit,0);
+});
+
 test('paged uncertainty after submit retains its exact page and does not dispatch another task',async()=>{
   const f=fixture('广告一,60\n广告二,40');f.batch.execution='paged';
   let closes=0;f.slot.tab={closed:false,close(){closes++;this.closed=true;},focus(){throw new Error('must not focus next task');}};

@@ -1,0 +1,30 @@
+{
+  "at": "2026-11-27T07:49:35.684Z",
+  "scope": "Isolated Chromium, production 0.6.0 bundle and AdMobAdapter, real Web Locks and 2500 ms throttle; fake backend only, no live AdMob writes.",
+  "script": {
+    "version": "0.6.0",
+    "sha256": "de42136419eb20a26e18f0988ec2f6c8b2e8fc511d56812b24020b8e53711b07"
+  },
+  "cases": [
+    {
+      "name": "all-app pagination, referenced preset group and 44 strictly serial mixed tasks",
+      "pass": true,
+      "requests": 44,
+      "peakSubmissions": 1,
+      "minSubmissionIntervalMs": 2508,
+      "replayedCheckpoint": false
+    },
+    {
+      "name": "multiple history plans/batches, 100-row pagination, all 147 rows copied once despite filters, readonly enrichment and CSV, preset persistence",
+      "pass": true,
+      "copiedRows": 147,
+      "copiedColumns": 5,
+      "liveCreates": 0
+    },
+    {
+      "name": "saved ID survives reload, readonly verify and resume finish remaining tasks without re-creation",
+      "pass": true,
+      "requests": 2
+    }
+  ]
+}

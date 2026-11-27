@@ -2,3 +2,13 @@ node_modules/
 .scratch/
 test-results/
 进度报告.md
+.playwright-mcp/
+结果/
+docs/local/
+docs/*-live*.json
+docs/*-live*.yml
+docs/live-*.json
+docs/batch-*-preview.json
+docs/batch-*-summary.json
+docs/batch-*-results.md
+docs/qrreader-*.json

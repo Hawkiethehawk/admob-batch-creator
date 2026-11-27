@@ -1,0 +1,82 @@
+{
+  "at": "2026-11-27T02:10:42.803Z",
+  "scope": "Isolated headless Chromium, production userscript and simulated empty AdMob/settings DOM. All network requests intercepted. Not live HubVPS/Tampermonkey acceptance.",
+  "script": {
+    "version": "0.5.13",
+    "sha256": "4682bebddb35de4078226967e1429c426a8f1cd9cf963f1610d4232dc024c139"
+  },
+  "cases": [
+    {
+      "name": "empty grid",
+      "passed": true,
+      "url": "https://admob.google.com/v2/apps/2222222222/adunits/list?authuser=2#units",
+      "identity": [
+        "pub-1111111111111111",
+        "测试应用",
+        "ca-app-pub-1111111111111111~2222222222"
+      ],
+      "status": "账号与应用已识别；提交前仍会逐页重新核对。",
+      "cached": "{\"publisherId\":\"pub-1111111111111111\",\"appId\":\"ca-app-pub-1111111111111111~2222222222\",\"appName\":\"测试应用\",\"currency\":\"USD\",\"evidence\":[\"当前应用路由 2222222222\",\"当前页面应用名称「测试应用」\",\"应用设置页显式 App ID\",\"底价币种采用用户已确定的批次 USD 配置，不代表页面字段实测币种\"]}",
+      "visits": [
+        "/v2/apps/2222222222/settings",
+        "/v2/apps/2222222222/adunits/list"
+      ],
+      "creates": 0,
+      "workers": 0
+    },
+    {
+      "name": "first-use page without grid",
+      "passed": true,
+      "url": "https://admob.google.com/v2/apps/2222222222/adunits/list?authuser=2#units",
+      "identity": [
+        "pub-1111111111111111",
+        "测试应用",
+        "ca-app-pub-1111111111111111~2222222222"
+      ],
+      "status": "账号与应用已识别；提交前仍会逐页重新核对。",
+      "cached": "{\"publisherId\":\"pub-1111111111111111\",\"appId\":\"ca-app-pub-1111111111111111~2222222222\",\"appName\":\"测试应用\",\"currency\":\"USD\",\"evidence\":[\"当前应用路由 2222222222\",\"当前页面应用名称「测试应用」\",\"应用设置页显式 App ID\",\"底价币种采用用户已确定的批次 USD 配置，不代表页面字段实测币种\"]}",
+      "visits": [
+        "/v2/apps/2222222222/settings",
+        "/v2/apps/2222222222/adunits/list"
+      ],
+      "creates": 0,
+      "workers": 0
+    },
+    {
+      "name": "observed first-use introduction with Start",
+      "passed": true,
+      "url": "https://admob.google.com/v2/apps/2222222222/adunits/list?authuser=2#units",
+      "identity": [
+        "pub-1111111111111111",
+        "测试应用",
+        "ca-app-pub-1111111111111111~2222222222"
+      ],
+      "status": "账号与应用已识别；提交前仍会逐页重新核对。",
+      "cached": "{\"publisherId\":\"pub-1111111111111111\",\"appId\":\"ca-app-pub-1111111111111111~2222222222\",\"appName\":\"测试应用\",\"currency\":\"USD\",\"evidence\":[\"当前应用路由 2222222222\",\"当前页面应用名称「测试应用」\",\"应用设置页显式 App ID\",\"底价币种采用用户已确定的批次 USD 配置，不代表页面字段实测币种\"]}",
+      "visits": [
+        "/v2/apps/2222222222/settings",
+        "/v2/apps/2222222222/adunits/list"
+      ],
+      "creates": 0,
+      "workers": 0
+    },
+    {
+      "name": "settings ID belongs to another app",
+      "passed": true,
+      "url": "https://admob.google.com/v2/apps/2222222222/adunits/list?authuser=2#units",
+      "identity": [
+        "未识别",
+        "未识别",
+        "未识别"
+      ],
+      "status": "当前 App ID 与当前应用路由不一致",
+      "cached": null,
+      "visits": [
+        "/v2/apps/2222222222/settings",
+        "/v2/apps/2222222222/adunits/list"
+      ],
+      "creates": 0,
+      "workers": 0
+    }
+  ]
+}

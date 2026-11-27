@@ -253,9 +253,12 @@ function csvCell(value: unknown): string {
 export function exportCsv(batch: Batch, filter: 'all' | 'success' | 'exceptions' = 'all'): string {
   const success = new Set<Status>(['success', 'exists']);
   const tasks = batch.tasks.filter((task) => filter === 'all' || (filter === 'success' ? success.has(task.status) : !success.has(task.status)));
-  const records: unknown[][] = [[ '原始行号', '发布商ID', '应用名称', 'App ID', '广告位名称', '广告格式', '请求底价模式', '请求底价USD', '实际底价模式', '实际底价', '实际币种', '广告位ID', '状态', '原因', '完成时间', '批次ID', '批次开始时间', '批次结束时间', '批次总耗时' ]];
+  const records: unknown[][] = [[ '原始行号', '发布商ID', '应用名称', 'App ID', '广告位名称', '广告格式', '请求底价模式', '请求底价USD', '实际底价模式', '实际底价', '实际币种', '广告位ID', '状态', '原因', '完成时间', '批次ID', '批次开始时间', '批次结束时间', '批次总耗时', '请求合作平台出价', '实际合作平台出价', '计划ID', '预设组ID', '预设组名称', '来源预设ID', '来源预设名称', '历史信息核对时间', '历史信息核对说明' ]];
   const timing = summarizeBatch(batch);
-  for (const task of tasks) records.push([task.line, batch.identity.publisherId, batch.identity.appName, batch.identity.appId, task.name, FORMAT_ZH[batch.format], batch.partnerBidding ? '不适用（合作平台出价）' : MODE_ZH[batch.mode ?? 'manual'], batch.partnerBidding ? '' : task.floor, task.actual?.mode === 'partner-bidding' ? '不适用（合作平台出价）' : task.actual?.mode, task.actual?.floor, task.actual?.currency, task.actual?.unitId, STATUS_ZH[task.status], task.reason, task.finishedAt, batch.id, timing.startedAt, timing.completedAt, batchElapsed(timing)]);
+  for (const task of tasks) {
+    const partner = task.partnerBidding ?? batch.partnerBidding ?? false, mode = task.mode ?? batch.mode ?? 'manual';
+    records.push([task.line, batch.identity.publisherId, batch.identity.appName, batch.identity.appId, task.name, FORMAT_ZH[task.format ?? batch.format], partner ? '不适用（合作平台出价）' : MODE_ZH[mode], partner ? '' : task.floor, task.actual?.mode === 'partner-bidding' ? '不适用（合作平台出价）' : task.actual?.mode, task.actual?.floor, task.actual?.currency, task.actual?.unitId, STATUS_ZH[task.status], task.reason, task.finishedAt, batch.id, timing.startedAt, timing.completedAt, batchElapsed(timing), partner ? '是' : '否', task.actual?.partnerBidding === undefined ? '未读取' : task.actual.partnerBidding ? '是' : '否', batch.planId, batch.presetGroupId, batch.presetGroupName ?? '未关联预设组', task.presetId, task.presetName ?? '未记录', task.historyCheckedAt, task.historyCheckError]);
+  }
   return `\uFEFF${records.map((row) => row.map(csvCell).join(',')).join('\r\n')}\r\n`;
 }
 
@@ -263,4 +266,18 @@ export function copyPairs(batch: Batch): string {
   // Spreadsheet quoting preserves embedded separators and refuses formula execution.
   const cell = (value: string) => { const text = spreadsheetText(value); return /[\t\r\n"]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text; };
   return batch.tasks.filter((task) => task.actual?.unitId).map((task) => `${cell(task.name)}\t${cell(task.actual!.unitId!)}`).join('\r\n');
+}
+
+export function copyDetailedResults(batches: Batch[]): string {
+  const cell = (value: string) => { const text = spreadsheetText(value); return /[\t\r\n"]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text; };
+  const rows = [['应用名称', '广告位类型', '出价方式', '广告位名称', '广告位ID']];
+  for (const batch of batches) for (const task of batch.tasks) {
+    const actual = task.actual;
+    const valid = !!actual?.unitId && new RegExp('^ca-app-' + batch.identity.publisherId + '/\\d{10}$').test(actual.unitId)
+      && (!actual.appId || actual.appId === batch.identity.appId);
+    const partner = actual?.partnerBidding ?? (actual?.mode === 'partner-bidding' ? true : task.partnerBidding ?? batch.partnerBidding ?? false);
+    rows.push([batch.identity.appName, FORMAT_ZH[(valid ? actual?.format : undefined) ?? task.format ?? batch.format] ?? '未知', partner ? 'bidding' : 'waterfall', (valid ? actual?.name : undefined) ?? task.name, valid ? actual!.unitId! : '']);
+  }
+  if (rows.length === 1) throw new Error('没有可复制的任务记录');
+  return rows.map(row => row.map(cell).join('\t')).join('\r\n');
 }

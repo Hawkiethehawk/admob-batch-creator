@@ -1,0 +1,13 @@
+{
+  "at": "2026-11-27T02:10:37.411Z",
+  "scope": "Isolated Chromium with production userscript and persistent simulated GM storage; all AdMob network requests intercepted; no real ad-unit creation.",
+  "version": "0.5.13",
+  "sha256": "4682bebddb35de4078226967e1429c426a8f1cd9cf963f1610d4232dc024c139",
+  "checks": [
+    "named preset saved",
+    "preset survived navigation and restored all settings on another app",
+    "calling a preset creates no batch and preview binds to the current app",
+    "hidden manual names survived persistence and generated naming",
+    "overwrite persisted and deletion removed only the selected preset"
+  ]
+}

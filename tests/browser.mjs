@@ -587,7 +587,7 @@ async function batchOpenFailure(browser) {
     await openPreview(run); await confirmCreation(run);
 
     const notice = panel.getByRole('status');
-    await notice.filter({ hasText: '创建页启动超时' }).waitFor({ timeout: 40000 });
+    await notice.filter({ hasText: '创建页启动超时' }).waitFor({ timeout: 90000 });
     await panel.locator('[data-action="start"]').waitFor();
     await run.page.waitForFunction(() => !document.querySelector('#abc-panel-host').shadowRoot.querySelector('[data-action="start"]').disabled);
     const draft = await readBatch(run.page);

@@ -4,6 +4,8 @@ import type { AdFormat, Batch, ExecutionMode, FloorMode, Identity, InputRow } fr
 import { batchElapsed, summarizeBatch } from './history.ts';
 import type { BatchSummary } from './history.ts';
 import { needsVerification } from './protocol.ts';
+import { normalizePresetConfig } from './presets.ts';
+import type { CreationPreset, PresetConfig } from './presets.ts';
 
 export interface PanelConfig {
   format: AdFormat;
@@ -35,6 +37,8 @@ export interface PanelActions {
   viewHistory?(batchId: string): Promise<void>;
   diagnostics(): Promise<void>;
   probe(): Promise<void>;
+  savePreset?(name: string, config: PresetConfig, id?: string): Promise<CreationPreset>;
+  deletePreset?(id: string): Promise<void>;
 }
 export interface PanelState {
   identity?: Identity;
@@ -48,6 +52,7 @@ export interface PanelState {
   workerUrl?: string;
   history?: BatchSummary[];
   historyBatch?: Batch;
+  presets?: CreationPreset[];
 }
 export interface PanelHandle {
   update(state: Partial<PanelState>): void;
@@ -119,6 +124,7 @@ export function mountPanel(actions: PanelActions): PanelHandle {
   let restoredBatchId = '';
   let lastBatchPhase = '';
   let editorBatchId = '';
+  let presetDraft = false;
   const clearedStoppedEditors = new Set<string>();
   const updateObservedInputs: (() => void)[] = [];
   const editableControls: (HTMLButtonElement | HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement)[] = [];
@@ -156,6 +162,61 @@ export function mountPanel(actions: PanelActions): PanelHandle {
   feedback.append(workerLink);
   accountSection.append(accountActions, capabilities);
   accountSection.append(element('p', '按所选底价模式创建，每条取得新 ID 后自动核验保存配置。', 'muted spacer'));
+
+  const presetSelect = element('select'); presetSelect.setAttribute('aria-label', '创建预设');
+  const presetName = element('input'); presetName.type = 'text'; presetName.maxLength = 60; presetName.placeholder = '例如 插页式 60-500'; presetName.setAttribute('aria-label', '预设名称');
+  const selectedPreset = () => state.presets?.find(preset => preset.id === presetSelect.value);
+  const guardPreset = () => {
+    if (isFrozen() || pendingPreview || historySelect.value) throw new Error('当前批次正在执行或待处理，请结束后再操作预设');
+  };
+  const presetConfig = (): PresetConfig => normalizePresetConfig({
+    format: format.value, mode: mode.value, execution: execution.value, partnerBidding: partnerBidding.checked,
+    prefix: prefix.value, prefixEnabled: applyPrefix.checked,
+    rows: inputRows.map(({ name, floor }) => ({ name, floor })),
+  });
+  if (actions.savePreset && actions.deletePreset) {
+    const presets = section('创建预设');
+    const selection = element('label', undefined, 'field'); selection.append(element('span', '已保存的预设'), presetSelect);
+    const naming = element('label', undefined, 'field spacer'); naming.append(element('span', '预设名称'), presetName);
+    const presetActions = element('div', undefined, 'actions spacer');
+    const save = async (overwrite: boolean) => {
+      guardPreset();
+      const selected = selectedPreset();
+      if (overwrite && !selected) throw new Error('请先选择需要覆盖的预设');
+      const saved = await actions.savePreset!(presetName.value, presetConfig(), overwrite ? selected!.id : undefined);
+      presetSelect.value = saved.id; presetName.value = saved.name;
+      state.notice = `已保存预设「${saved.name}」`; renderNotice();
+    };
+    presetActions.append(
+      button('preset-load', '调用预设', async () => {
+        guardPreset(); const preset = selectedPreset();
+        if (!preset) throw new Error('请先选择预设');
+        const saved = normalizePresetConfig(preset.config);
+        format.value = saved.format; mode.value = saved.mode; execution.value = saved.execution;
+        partnerBidding.checked = saved.partnerBidding; prefix.value = saved.prefix; applyPrefix.checked = saved.prefixEnabled;
+        inputRows = saved.rows.map((row, index) => ({ ...row, line: index + 1, errors: [] }));
+        presetDraft = true; editorBatchId = '';
+        invalidate(); renderRows();
+        state.notice = `已调用预设「${preset.name}」。核对当前应用及清单后，点击“开始创建”查看预览。`; renderNotice();
+      }),
+      button('preset-save', '保存为新预设', () => save(false)),
+      button('preset-overwrite', '覆盖所选', () => save(true)),
+      button('preset-delete', '删除预设', async () => {
+        guardPreset(); const preset = selectedPreset(); if (!preset) throw new Error('请先选择预设');
+        await actions.deletePreset!(preset.id); presetName.value = '';
+        state.notice = `已删除预设「${preset.name}」`; renderNotice();
+      }),
+    );
+    presetSelect.addEventListener('change', () => { presetName.value = selectedPreset()?.name ?? ''; updateControls(); });
+    presetName.addEventListener('input', updateControls);
+    editableControls.push(presetSelect, presetName);
+    presets.append(selection, naming, presetActions, element('p', '保存整批设置、前缀和名称/底价清单。调用时使用当前应用。', 'muted spacer'));
+  }
+  function renderPresets(): void {
+    const selected = presetSelect.value;
+    presetSelect.replaceChildren(option('', '请选择预设'), ...(state.presets ?? []).map(preset => option(preset.id, preset.name)));
+    presetSelect.value = state.presets?.some(preset => preset.id === selected) ? selected : '';
+  }
 
   const settings = section('整批设置'); const config = element('div', undefined, 'config');
   const format = element('select'); format.setAttribute('aria-label', '广告格式');
@@ -261,7 +322,7 @@ export function mountPanel(actions: PanelActions): PanelHandle {
 
   const rowNodes: { name: HTMLInputElement; floor: HTMLInputElement; error: HTMLElement; errorRow: HTMLTableRowElement; remove: HTMLButtonElement }[] = [];
   function restoreDraftInput(batch: Batch | undefined): void {
-    if (!batch || batch.phase === 'done' || inputRows.length || restoredBatchId === batch.id) return;
+    if (!batch || presetDraft || batch.phase === 'done' || inputRows.length || restoredBatchId === batch.id) return;
     // A refreshed controller restores the persisted draft but the editor was
     // empty, leaving preflight disabled and the draft impossible to re-check.
     inputRows = batch.tasks.map(task => ({ line: task.line, name: task.name, floor: task.floor, errors: [] }));
@@ -417,6 +478,13 @@ export function mountPanel(actions: PanelActions): PanelHandle {
     rowNodes.forEach(nodes => { nodes.name.disabled = locked; nodes.floor.disabled = locked; nodes.remove.disabled = locked; });
     const identity = displayedIdentity();
     Object.values(buttons).forEach(b => { b.disabled = busy || !!pendingPreview; });
+    if (buttons['preset-load']) {
+      const selected = !!selectedPreset(), named = !!presetName.value.trim(), invalid = inputRows.some(row => row.errors.length);
+      buttons['preset-load'].disabled = locked || !selected;
+      buttons['preset-save'].disabled = locked || !named || invalid;
+      buttons['preset-overwrite'].disabled = locked || !selected || !named || invalid;
+      buttons['preset-delete'].disabled = locked || !selected;
+    }
     buttons['confirm-create'].disabled = busy || frozen || !pendingPreview || !identity;
     historySelect.disabled = busy || !!pendingPreview;
     const valid = inputRows.length > 0 && inputRows.every(row => !row.errors.length);
@@ -534,12 +602,14 @@ export function mountPanel(actions: PanelActions): PanelHandle {
     const createdAt = Date.parse(batch.createdAt);
     const entries = batch.tasks.flatMap(task => task.logs.map((log, index) => ({ ...log, name: task.name, line: task.line, interval: elapsedText(index ? Date.parse(task.logs[index - 1].at) : createdAt, Date.parse(log.at)), elapsed: elapsedText(createdAt, Date.parse(log.at)) })));
     entries.sort((a, b) => a.at.localeCompare(b.at));
-    logs.textContent = entries.slice(-150).map(log => `${safeLogText(log.at)} [${log.line} ${safeLogText(log.name)}] ${logStepLabel(log.step)} · 累计耗时 ${log.elapsed} / 本行上步间隔 ${log.interval}${log.message ? ` · ${safeLogText(log.message)}` : ''}`).join('\n');
+    const lines = entries.slice(batch.startupError ? -149 : -150).map(log => `${safeLogText(log.at)} [${log.line} ${safeLogText(log.name)}] ${logStepLabel(log.step)} · 累计耗时 ${log.elapsed} / 本行上步间隔 ${log.interval}${log.message ? ` · ${safeLogText(log.message)}` : ''}`);
+    if (batch.startupError) lines.push(`${safeLogText(batch.startupFailedAt || '')} [整批启动检查] ${safeLogText(batch.startupError)}`);
+    logs.textContent = lines.join('\n');
   }
   collapse.addEventListener('click', () => {
     const collapsed = shell.classList.toggle('collapsed'); collapse.textContent = collapsed ? '展开' : '收起'; collapse.setAttribute('aria-expanded', String(!collapsed));
   });
-  renderRows(); renderChecks(); renderIdentity(); updateControls();
+  renderPresets(); renderRows(); renderChecks(); renderIdentity(); updateControls();
   const panelView = host.ownerDocument.defaultView!;
   const timingTimer = panelView.setInterval(renderTiming, 1000);
   return {
@@ -556,7 +626,9 @@ export function mountPanel(actions: PanelActions): PanelHandle {
         lastBatchPhase=phase;
       }
       Object.assign(state, patch);
-      if (patch.batch && (isFrozen() || patch.batch.phase === 'draft')) {
+      if (patch.batch && patch.batch.phase !== 'draft') presetDraft = false;
+      if (patch.presets) renderPresets();
+      if (patch.batch && (isFrozen() || patch.batch.phase === 'draft' && !presetDraft)) {
         const previouslyManual = manualFloor();
         format.value = patch.batch.format; mode.value = patch.batch.mode ?? 'manual'; execution.value = patch.batch.execution === 'single' ? 'single' : 'paged';
         partnerBidding.checked = patch.batch.partnerBidding === true;

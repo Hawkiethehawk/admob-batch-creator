@@ -1,6 +1,7 @@
 import type { Actual, Adapter, AdFormat, FloorMode, Identity, Lookup } from './types.ts';
 import { MEDIA_DEFAULTS, REWARD_DEFAULT } from './types.ts';
 import { decimalEqual, normalizeDecimal, matchesFloor } from './core.ts';
+import type { AppCatalog, AppTarget } from './serial-model.ts';
 
 /**
  * These labels come from the live Chinese AdMob pages observed on
@@ -288,6 +289,107 @@ export class AdMobAdapter implements Adapter {
   submitted = false;
   constructor(doc: Document = document, timeout = 20_000) { this.doc = doc; this.timeout = timeout; }
 
+  private applicationsPage(): { start: number; end: number; total: number; apps: AppTarget[]; publisherId: string } {
+    if (!/^\/v2\/apps\/list\/?$/.test(this.doc.location.pathname)) throw new AdapterError('IDENTITY', '请进入“所有应用”页面识别应用');
+    const grid = one(elements(this.doc, '[role="grid"][aria-label="应用"]'), '应用列表');
+    const apps = elements(grid, '.particle-table-row[role="row"]').map(row => {
+      const idCell = row.querySelector('ess-cell[essfield="app_mgmt_external_id"]');
+      const ids = [...new Set((fieldText(idCell).replace(/\s/g, '').match(/ca-app-pub-\d{16}~\d{10}/g) || []))];
+      if (ids.length !== 1) throw new AdapterError('IDENTITY', '应用行缺少唯一显式 App ID');
+      const match = ids[0].match(APP_RX)!;
+      const nameCell = row.querySelector('ess-cell[essfield="app_mgmt_app"]');
+      const appName = fieldText(nameCell?.querySelector('.primary-label-text,.primary-label'), true);
+      if (!appName) throw new AdapterError('IDENTITY', '应用行缺少应用名称');
+      const storeId = fieldText(row.querySelector('ess-cell[essfield="app_mgmt_store_id"]'), true);
+      const platform = fieldText(nameCell?.querySelector('.secondary-label'));
+      const publisherId = 'pub-' + match[1];
+      const link = row.querySelector('a[href*="/adunits/list"]');
+      if (link) {
+        const url = new URL(link.getAttribute('href')!, this.doc.location.href);
+        if (url.origin !== this.doc.location.origin || url.pathname !== '/v2/apps/' + match[2] + '/adunits/list'
+          || url.searchParams.has('pub') && url.searchParams.get('pub') !== publisherId) throw new AdapterError('IDENTITY', '应用行的 App ID 与广告单元入口冲突');
+      }
+      return { publisherId, appId: ids[0], appName, currency: 'USD', evidence: ['所有应用列表中的显式 App ID、名称和包名'], storeId, platform };
+    });
+    if (new Set(apps.map(app => app.appId)).size !== apps.length) throw new AdapterError('IDENTITY', '当前页出现重复 App ID');
+    const pubs = new Set(apps.map(app => app.publisherId));
+    const selectedPublisher = new URL(this.doc.location.href).searchParams.get('pub');
+    if (selectedPublisher) { if (!PUBLISHER_RX.test(selectedPublisher)) throw new AdapterError('IDENTITY', '当前发布商参数无效'); pubs.add(selectedPublisher); }
+    if (pubs.size !== 1) throw new AdapterError('IDENTITY', '应用列表发布商缺失或不一致');
+    const next = one(elements(this.doc, '.pager-buttons material-button.next[aria-label="转到下一页"], .pager-buttons button.next[aria-label="转到下一页"]'), '应用列表分页');
+    const page = txt(next.parentElement?.parentElement).match(/第\s*(\d+)\s*-\s*(\d+)\s*行[，,]\s*共\s*(\d+)\s*行/);
+    if (!page) throw new AdapterError('STRUCTURE', '应用列表缺少明确的分页总数');
+    const start = Number(page[1]), end = Number(page[2]), total = Number(page[3]);
+    if (!Number.isSafeInteger(total) || total < 0 || end > total || start > end || (total > 0 && start < 1)) throw new AdapterError('STRUCTURE', '应用分页范围无效');
+    return { start, end, total, apps, publisherId: [...pubs][0] };
+  }
+  readApplications(): AppCatalog {
+    const page = this.applicationsPage();
+    return { publisherId: page.publisherId, apps: page.apps, total: page.total,
+      complete: page.apps.length === page.total && (page.total === 0 || page.start === 1 && page.end === page.total) };
+  }
+  async scanApplications(): Promise<AppCatalog> {
+    const original = this.doc.location.href;
+    let initial = await this.wait(() => { try { return this.applicationsPage(); } catch (error) {
+      if (!/^\/v2\/apps\/list\/?$/.test(this.doc.location.pathname)) throw error; return undefined;
+    } }, '等待所有应用列表');
+    const control = (kind: 'first' | 'next'): Element => one(elements(this.doc, '.pager-buttons material-button.' + kind + ', .pager-buttons button.' + kind).filter(enabled), '应用列表分页 ' + kind);
+    const stillHere = () => { if (this.doc.location.href !== original) throw new AdapterError('IDENTITY', '扫描期间页面已切换，停止读取应用'); };
+    const settled = async (start: number, previous = '') => {
+      let fingerprint = '', observedAt = 0;
+      return this.wait(() => {
+      stillHere(); const page = this.applicationsPage();
+      if (page.publisherId !== initial.publisherId || page.total !== initial.total) throw new AdapterError('IDENTITY', '扫描期间发布商或筛选结果发生变化，请重新识别');
+      const ids = page.apps.map(app => app.appId).join('|');
+      if (page.start !== start || page.apps.length !== (page.total ? page.end - page.start + 1 : 0) || ids === previous) { fingerprint = ''; return undefined; }
+      if (fingerprint !== ids) { fingerprint = ids; observedAt = Date.now(); return undefined; }
+      return Date.now() - observedAt >= 200 ? page : undefined;
+      }, '等待应用分页内容');
+    };
+    if (initial.total === 0) return { publisherId: initial.publisherId, apps: [], total: 0, complete: true };
+    if (initial.start !== 1) { const previous = initial.apps.map(app => app.appId).join('|'); click(control('first'), '返回应用列表第一页'); initial = await settled(1, previous); }
+    else initial = await settled(1);
+    const apps = new Map<string, AppTarget>(); let page = initial;
+    for (let count = 0; count < 1000; count++) {
+      stillHere();
+      for (const app of page.apps) {
+        if (apps.has(app.appId)) throw new AdapterError('STRUCTURE', '跨页应用重复，不能确认完整应用列表');
+        apps.set(app.appId, app);
+      }
+      if (page.end === page.total) break;
+      const nextStart = page.end + 1, previous = page.apps.map(app => app.appId).join('|'); click(control('next'), '读取下一页应用'); page = await settled(nextStart, previous);
+    }
+    if (apps.size !== initial.total) throw new AdapterError('STRUCTURE', '应用未全部读取，请重新识别');
+    stillHere();
+    if (page.start !== 1) { const previous = page.apps.map(app => app.appId).join('|'); click(control('first'), '恢复应用列表第一页'); await settled(1, previous); }
+    return { publisherId: initial.publisherId, apps: [...apps.values()], total: initial.total, complete: true };
+  }
+  async openApplication(target: Identity, from?: Identity): Promise<Identity> {
+    const match = target.appId.match(APP_RX);
+    if (!match || target.publisherId !== 'pub-' + match[1]) throw new AdapterError('IDENTITY', '目标应用身份无效');
+    const current = routeAppId(this.doc), selectedPublisher = new URL(this.doc.location.href).searchParams.get('pub');
+    if (selectedPublisher && selectedPublisher !== target.publisherId) throw new AdapterError('IDENTITY', '当前账号与目标发布商不一致');
+    if (from && (from.publisherId !== target.publisherId || current !== from.appId.split('~')[1])) throw new AdapterError('IDENTITY', '页面已离开上一个应用，停止自动切换');
+    if (!from && current && current !== match[2]) throw new AdapterError('IDENTITY', '当前应用与计划起点不一致，请从所有应用页启动');
+    if (!current && !/^\/v2\/apps\/list\/?$/.test(this.doc.location.pathname)) throw new AdapterError('IDENTITY', '当前页面不是可确认的应用列表');
+    if (current !== match[2]) {
+      // Duplicate app names and a retained list cannot certify a new app.
+      await this.routeWithinDocument('/v2/apps/' + match[2] + '/settings?pub=' + target.publisherId, () =>
+        appIdText(this.doc) === target.appId && appNameFromPage(this.doc) === target.appName,
+      '核对目标应用的显式 App ID', this.timeout, true);
+      const observed = await this.identify();
+      if (observed.appId !== target.appId || observed.publisherId !== target.publisherId) throw new AdapterError('IDENTITY', '应用设置中的身份与目标不一致');
+    }
+    const path = '/v2/apps/' + match[2] + '/adunits/list?pub=' + target.publisherId;
+    await this.routeWithinDocument(path, () => {
+      if (!this.identityListReady()) return false;
+      return appNameFromPage(this.doc) === target.appName;
+    }, '打开计划中的应用', this.timeout, true);
+    const identity = await this.identify();
+    if (identity.publisherId !== target.publisherId || identity.appId !== target.appId || identity.appName !== target.appName) throw new AdapterError('IDENTITY', '目标应用的实际身份与预览不一致');
+    return identity;
+  }
+
   private sleep(ms: number): Promise<void> {
     return new Promise((resolve) => this.doc.defaultView!.setTimeout(resolve, ms));
   }
@@ -332,6 +434,58 @@ export class AdMobAdapter implements Adapter {
   private saveIdentity(identity: Identity, app: string): void {
     try { this.doc.defaultView?.sessionStorage.setItem(SESSION_IDENTITY + app, JSON.stringify(identity)); } catch { /* storage unavailable is not fatal */ }
   }
+  private identityListReady(): boolean {
+    if (!this.onListRoute() || this.activeForm()) return false;
+    if (this.grid() || elements(this.doc, 'material-button,button,[role="button"]').some(control =>
+      sameLabel(accessibleName(control), ZH.add) || sameLabel(fieldText(control), ZH.add))) return true;
+    // The real first-use page has no grid or Add action: it shows this
+    // introduction and a Start button. Reading identity must not click it.
+    const main = this.doc.querySelector('main,[role="main"]');
+    return !!main && elements(main, 'h1,h2,h3,p,div,span').some(element =>
+      sameLabel(fieldText(element), ['创建广告单元以展示广告']))
+      && elements(main, 'material-button,button,[role="button"]').filter(control =>
+        sameLabel(accessibleName(control), ['开始']) || sameLabel(fieldText(control), ['开始'])).length === 1;
+  }
+  private async identityFromSettings(app: string, appName: string): Promise<string> {
+    const manual = '当前列表没有可核对的广告位 ID；请打开“应用设置”点击“重新识别”，再返回广告单元页面';
+    const loc = this.doc.location;
+    const original = loc.href;
+    const originalState = this.doc.defaultView!.history.state;
+    const target = new URL(`/v2/apps/${app}/settings`, original);
+    target.search = loc.search;
+    const linked = elements(this.doc, 'material-list-item[href],a[href],[role="link"][href]').some(link => {
+      try {
+        const url = new URL(link.getAttribute('href')!, original);
+        return url.origin === loc.origin && url.pathname === target.pathname
+          && /应用设置/.test(accessibleName(link) + fieldText(link));
+      } catch { return false; }
+    });
+    if (!this.canRouteWithinDocument() || !this.identityListReady() || !linked) throw new AdapterError('IDENTITY', manual);
+    let value: string | undefined;
+    try {
+      // A new app has no ad-unit publisher prefix. Read its explicit App ID
+      // through the platform's SPA settings route, then restore the list.
+      await this.routeWithinDocument(target.href, () => {
+        const name = appNameFromPage(this.doc);
+        if (!name) return false;
+        if (name !== appName) throw new AdapterError('IDENTITY', '应用设置页的应用名称发生变化，请重新识别当前应用');
+        value = appIdText(this.doc);
+        if (!value) return false;
+        if (value.match(APP_RX)?.[2] !== app) throw new AdapterError('IDENTITY', '当前 App ID 与当前应用路由不一致');
+        return true;
+      }, '读取应用设置中的 App ID', this.timeout, true);
+    } catch (error) {
+      if (error instanceof AdapterError && error.code === 'TIMEOUT') throw new AdapterError('IDENTITY', manual);
+      throw error;
+    } finally {
+      // Preserve a deliberate user navigation made while the read was pending.
+      if (loc.href === target.href) {
+        this.doc.defaultView!.history.replaceState(originalState, '', original);
+        await this.routeWithinDocument(original, () => this.identityListReady(), '返回当前应用的广告单元页面', this.timeout, true);
+      }
+    }
+    return value!;
+  }
   async identify(): Promise<Identity> {
     const loc = this.doc.location;
     if (loc && /accounts\.google\.com$/.test(loc.hostname)) throw new AdapterError('LOGIN', '登录已失效，请在原浏览器恢复登录');
@@ -341,16 +495,22 @@ export class AdMobAdapter implements Adapter {
     // grid may not have rendered yet. Wait for one identity source instead of
     // failing immediately and requiring a manual re-identify.
     const snapshot = await this.wait(() => {
-      const appName = appNameFromPage(this.doc);
+      if (routeAppId(this.doc) !== app) throw new AdapterError('IDENTITY', '识别期间应用已切换，请重新识别当前应用');
+      const receipt = this.creationReceipt();
+      const pageName = appNameFromPage(this.doc);
+      if (receipt && pageName && receipt.appName !== pageName) throw new AdapterError('IDENTITY', '创建完成说明与当前页面的应用名称不一致');
+      const appName = pageName || receipt?.appName;
       if (!appName) return undefined;
       const appIdTextValue = appIdText(this.doc);
       const unit = firstUnit(this.doc);
       const cached = (this.onCreateRoute() ? this.openingIdentity : undefined) ?? this.identityFromSession(app);
       const cacheUsable = !!cached && cached.appName === appName && cached.appId.endsWith(`~${app}`);
-      if (!appIdTextValue && !unit && !cacheUsable) return undefined;
+      if (!appIdTextValue && !unit && !cacheUsable && !this.identityListReady()) return undefined;
       return { appName, appIdTextValue, unit, cached: cacheUsable ? cached : undefined };
     }, '等待当前应用身份');
-    const { appName, appIdTextValue, unit, cached } = snapshot;
+    const { appName, unit, cached } = snapshot;
+    let { appIdTextValue } = snapshot;
+    if (!appIdTextValue && !unit && !cached) appIdTextValue = await this.identityFromSettings(app, appName);
     let publisherId: string | undefined;
     let appId: string | undefined;
     if (appIdTextValue) {
@@ -377,6 +537,7 @@ export class AdMobAdapter implements Adapter {
         '底价币种采用用户已确定的批次 USD 配置，不代表页面字段实测币种',
       ],
     };
+    if (routeAppId(this.doc) !== app || (appNameFromPage(this.doc) || this.creationReceipt()?.appName) !== appName) throw new AdapterError('IDENTITY', '识别期间应用已切换，请重新识别当前应用');
     this.saveIdentity(identity, app);
     return identity;
   }
@@ -416,18 +577,20 @@ export class AdMobAdapter implements Adapter {
     return this.doc.location.protocol === 'https:' && ['admob.google.com', 'apps.admob.com'].includes(this.doc.location.hostname);
   }
   private async routeWithinDocument(path: string, ready: () => boolean, step: string, timeout = 4000, replace = false): Promise<void> {
-    if (!this.canRouteWithinDocument() || !/^\/v2\/apps\/\d{10}\/adunits\/(?:list|\d{10}\/edit)$/.test(path)) {
+    const target = new URL(path, this.doc.location.href);
+    if (!this.canRouteWithinDocument() || target.origin !== this.doc.location.origin
+      || !/^\/v2\/apps\/\d{10}\/(?:settings|adunits\/(?:list|\d{10}\/edit))\/?$/.test(target.pathname)) {
       throw new AdapterError('STRUCTURE', '不能导航到未经核对的应用或广告单元路径');
     }
     const view = this.doc.defaultView!;
     // This is the platform's observed SPA history path: no document reload,
     // worker restart, iframe or new submission is involved.
-    if (view.location.pathname !== path) {
-      if (replace) view.history.replaceState(view.history.state, '', path);
-      else view.history.pushState(view.history.state, '', path);
+    if (view.location.href !== target.href) {
+      if (replace) view.history.replaceState(view.history.state, '', target.href);
+      else view.history.pushState(view.history.state, '', target.href);
     }
     view.dispatchEvent(new view.PopStateEvent('popstate', { state: view.history.state }));
-    await this.wait(() => view.location.pathname === path && ready(), step, timeout);
+    await this.wait(() => view.location.href === target.href && ready(), step, timeout);
   }
   private targetListApp(expected?: Identity): string {
     const current = routeAppId(this.doc);
@@ -441,7 +604,8 @@ export class AdMobAdapter implements Adapter {
     return app;
   }
   private listReady(app: string): boolean {
-    if (!this.onListRoute() || routeAppId(this.doc) !== app || !this.grid()) return false;
+    if (!this.onListRoute() || routeAppId(this.doc) !== app) return false;
+    if (!this.grid()) return this.identityListReady();
     // AdMob retains the prior list behind editors. The URL and that old grid
     // alone must not certify a completed SPA transition.
     if (elements(this.doc, 'format-creator, .instructions-container .instructions').length
@@ -804,7 +968,7 @@ export class AdMobAdapter implements Adapter {
     }
     if (this.formatCards().length) return undefined;
     // Preserve the observed legacy titled form when there is no real creator.
-    const title = elements(this.doc, 'h1,h2').find((e) => /创建广告单元/.test(txt(e)));
+    const title = elements(this.doc, 'h1,h2').find((e) => /^创建广告单元$/.test(txt(e)));
     if (title) return title.closest('main,[role="main"],form') || this.doc.body;
     return undefined;
   }
@@ -857,15 +1021,29 @@ export class AdMobAdapter implements Adapter {
   }
   private assertSavedPartnerBidding(expected: boolean, actual: Partial<Actual>): void {
     let value: string | undefined;
-    try { value = this.savedField('合作平台出价'); }
+    let checked: boolean | undefined;
+    try {
+      value = this.savedField('合作平台出价');
+      // The real saved editor renders an immutable checkbox rather than a
+      // collapsed text summary. A live creator or editable checkbox is not
+      // evidence that the platform saved this setting.
+      if (/\/adunits\/\d{10}\/edit\/?$/.test(this.doc.location.pathname) && !this.activeForm()) {
+        const control = this.partnerCheckbox(this.doc.body);
+        if (control && !enabled(control)) checked = this.partnerChecked(control);
+      }
+    }
     catch (error) {
       if (error instanceof AdapterError) error.actual = { ...actual, ...error.actual };
       throw error;
     }
-    const enabled = value && sameLabel(value, ['已启用', '启用', '是']);
-    const disabled = value && sameLabel(value, ['已停用', '停用', '未启用', '否']);
-    if (enabled || disabled) actual.partnerBidding = !!enabled;
-    if ((value !== undefined && !enabled && !disabled) || (actual.partnerBidding !== undefined && actual.partnerBidding !== expected)
+    const summaryEnabled = value && sameLabel(value, ['已启用', '启用', '是']);
+    const summaryDisabled = value && sameLabel(value, ['已停用', '停用', '未启用', '否']);
+    if (summaryEnabled || summaryDisabled) actual.partnerBidding = !!summaryEnabled;
+    if (checked !== undefined) {
+      if (actual.partnerBidding !== undefined && actual.partnerBidding !== checked) throw new AdapterError('VERIFY', '保存后合作平台出价摘要与复选框冲突，保留 ID 待核验', true, actual);
+      actual.partnerBidding = checked;
+    }
+    if ((value !== undefined && !summaryEnabled && !summaryDisabled) || (actual.partnerBidding !== undefined && actual.partnerBidding !== expected)
       || (expected && actual.partnerBidding === undefined)) {
       throw new AdapterError('VERIFY', '保存后合作平台出价状态缺失、无法识别或与请求不一致，保留 ID 待核验', true, actual);
     }
@@ -958,7 +1136,9 @@ export class AdMobAdapter implements Adapter {
   private async selectFormat(format: AdFormat, identity: Identity): Promise<void> {
     if (!this.onCreateRoute() || !this.formatCards().length) {
       await this.home(identity);
-      const add = elements(this.doc, 'material-button[aria-label="添加广告单元"], [role="button"][aria-label="添加广告单元"]');
+      const add = elements(this.doc, 'material-button,button,[role="button"]').filter(control =>
+        sameLabel(accessibleName(control), ZH.add) || sameLabel(fieldText(control), ZH.add)
+        || !this.grid() && (sameLabel(accessibleName(control), ['开始']) || sameLabel(fieldText(control), ['开始'])));
       click(one(add, '添加广告单元'), '添加广告单元');
       await this.wait(() => this.formatCards().length > 0, '等待广告格式选择');
     }
@@ -1180,20 +1360,22 @@ export class AdMobAdapter implements Adapter {
   }
 
   private creationReceipt(): { unitId: string; appId: string; publisherId: string; name: string; appName: string; format: AdFormat } | undefined {
-    const instructionScopes = elements(this.doc, '.instructions-container .instructions').filter(scope =>
-      elements(scope, 'ol > li').some(li => /请使用下面的广告单元\s*ID\s*来集成代码/.test(txt(li))));
+    const standard = /请使用下面的广告单元\s*ID\s*来集成代码/;
+    const partner = /使用以下详细信息在中介平台上映射您的\s*AdMob\s*广告单元/;
+    const instructionScopes = elements(this.doc, '.instructions-container .instructions, material-dialog.instructions-dialog .instructions').filter(scope =>
+      elements(scope, 'ol > li').some(li => standard.test(txt(li)) || partner.test(txt(li))));
     if (!instructionScopes.length) return undefined;
     const fail = (message: string): never => { throw new AdapterError('VERIFY', '创建完成说明：' + message); };
     if (instructionScopes.length !== 1) return fail('出现多个成功说明区域，不能确认本次广告单元');
     const scope = instructionScopes[0];
     const rows = elements(scope, 'ol > li');
-    const unitRows = rows.filter(li => /请使用下面的广告单元\s*ID\s*来集成代码/.test(txt(li)));
+    const partnerRows = rows.filter(li => partner.test(txt(li)));
+    const unitRows = rows.filter(li => standard.test(txt(li)));
     const appRows = rows.filter(li => /使用下面这个应用\s*ID\s*完成/.test(txt(li)));
-    if (unitRows.length !== 1 || appRows.length !== 1) return fail('应用 ID 或广告单元 ID 的说明行不唯一');
-    const card = (row: Element): { id: string; name: string; image: Element } => {
-      const copies = elements(row, 'div.copy-button[data-value]');
-      if (copies.length !== 1) return fail('说明行的复制 ID 控件不唯一');
-      const copy = copies[0];
+    const isPartner = partnerRows.length > 0;
+    if (isPartner ? partnerRows.length !== 1 || unitRows.length > 0 || appRows.length > 0 : unitRows.length !== 1 || appRows.length !== 1) return fail('应用 ID 或广告单元 ID 的说明行不唯一');
+    const copyIn = (row: Element): Element => one(elements(row, 'div.copy-button[data-value]'), '创建完成说明复制 ID');
+    const card = (copy: Element): { id: string; name: string; image: Element } => {
       const value = copy.previousElementSibling;
       const id = copy.getAttribute('data-value') || '';
       if (!value || !visible(value) || txt(value) !== id) return fail('复制 ID 与相邻可见文字不一致');
@@ -1201,22 +1383,33 @@ export class AdMobAdapter implements Adapter {
       if (images.length !== 1 || !images[0].getAttribute('alt')?.trim()) return fail('ID 卡片缺少唯一名称');
       return { id, name: images[0].getAttribute('alt')!, image: images[0] };
     };
-    const unit = card(unitRows[0]);
-    const app = card(appRows[0]);
+    let appCopy: Element, unitCopy: Element;
+    if (isPartner) {
+      const row = partnerRows[0];
+      if (!/AdMob应用ID/.test(compact(txt(row))) || !/AdMob广告单元ID/.test(compact(txt(row)))) return fail('合作平台出价说明缺少 ID 标签');
+      const copies = elements(row, 'div.copy-button[data-value]');
+      const apps = copies.filter(copy => APP_RX.test(copy.getAttribute('data-value') || ''));
+      const units = copies.filter(copy => UNIT_RX.test(copy.getAttribute('data-value') || ''));
+      if (copies.length !== 2 || apps.length !== 1 || units.length !== 1) return fail('合作平台出价说明中的应用 ID 或广告单元 ID 不唯一');
+      appCopy = apps[0]; unitCopy = units[0];
+    } else { appCopy = copyIn(appRows[0]); unitCopy = copyIn(unitRows[0]); }
+    const unit = card(unitCopy);
+    const app = card(appCopy);
     const unitMatch = unit.id.match(UNIT_RX);
     const appMatch = app.id.match(APP_RX);
     if (!unitMatch || !appMatch) return fail('应用 ID 与广告单元 ID 类型或格式不正确');
     if (unitMatch[1] !== appMatch[1] || routeAppId(this.doc) !== appMatch[2]) return fail('发布商或应用与当前应用路由不一致');
     const formats = new Set<AdFormat>();
-    for (const link of elements(unitRows[0], 'a[href]')) {
+    for (const link of elements(isPartner ? partnerRows[0] : unitRows[0], 'a[href]')) {
       const url = new URL(link.getAttribute('href')!, this.doc.location.href);
       if (url.hostname !== 'developers.google.com') continue;
-      const match = url.pathname.match(/^\/admob\/(?:android|ios)\/(banner|interstitial|rewarded-interstitial|rewarded|app-open|native)(?:\/|$)/);
-      if (match) formats.add(match[1] as AdFormat);
+      const match = url.pathname.match(/^\/admob\/(?:android|ios)\/(banner|interstitial|rewarded-interstitial|rewarded|app-open(?:-ads)?|native)(?:\/|$)/);
+      if (match) formats.add((match[1] === 'app-open-ads' ? 'app-open' : match[1]) as AdFormat);
     }
-    if (formats.size !== 1) return fail('广告单元植入指南未明确对应唯一广告格式');
-    const format = [...formats][0];
     const iconFormat = (unit.image.getAttribute('src') || '').match(/admob_format_(banner|interstitial|rewarded_interstitial|rewarded-interstitial|rewarded|app_open|app-open|native)_icon/);
+    if (isPartner && iconFormat) formats.add(iconFormat[1].replaceAll('_', '-') as AdFormat);
+    if (formats.size !== 1) return fail('广告单元说明未明确对应唯一广告格式');
+    const format = [...formats][0];
     if (iconFormat && iconFormat[1].replaceAll('_', '-') !== format) return fail('广告格式图标与植入指南冲突');
     return { unitId: unit.id, appId: app.id, publisherId: `pub-${unitMatch[1]}`, name: unit.name, appName: app.name, format };
   }
